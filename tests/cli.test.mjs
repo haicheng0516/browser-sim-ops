@@ -44,3 +44,49 @@ test('CLI stop does not erase an unreadable lease', () => isolated((dir, run) =>
   assert.equal(r.status, 1);
   assert.equal(fs.readFileSync(file, 'utf8'), '{broken');
 }));
+
+// check: offline plan format check, no --udid, never creates a lease or lock.
+function checkPlan(body) {
+  let res;
+  isolated((dir, run) => {
+    const f = path.join(dir, 'plan.json');
+    fs.writeFileSync(f, typeof body === 'string' ? body : JSON.stringify(body));
+    const r = run('check', '--plan', f);
+    res = { code: r.status, out: JSON.parse(r.stdout), raw: r.stdout + r.stderr,
+      state: fs.readdirSync(dir).filter(x => x !== 'plan.json'), leases: fs.readdirSync(path.join(dir, 'leases')) };
+  });
+  assert.deepEqual(res.state, ['leases'], 'check must not create locks or other state');
+  assert.deepEqual(res.leases, []);
+  return res;
+}
+
+test('CLI check accepts a valid plan and reports steps/commit', () => {
+  const r = checkPlan({ strict_commit: true, steps: [
+    { tap: { id: 'next' }, expect: { label: 'Name' } },
+    { tap: { label: 'Submit' }, commit: true, expect: { label: 'Done' } },
+  ] });
+  assert.equal(r.code, 0, r.raw);
+  assert.deepEqual(r.out, { status: 'ok', steps: 2, commit: true, strict_commit: true });
+});
+
+test('CLI check rejects more than 20 steps with a split hint', () => {
+  const r = checkPlan({ steps: Array.from({ length: 21 }, () => ({ type: 'a' })) });
+  assert.equal(r.code, 2, r.raw);
+  assert.equal(r.out.status, 'error');
+  assert.match(r.out.error, /21 items.*拆成两组，提交单独一组/);
+});
+
+test('CLI check names the step and field for mutually exclusive tap locators', () => {
+  const r = checkPlan({ steps: [{ tap: { id: 'a', x: 10, y: 20 }, expect: { label: 'b' } }] });
+  assert.equal(r.code, 2, r.raw);
+  assert.equal(r.out.step, 0);
+  assert.equal(r.out.field, 'tap');
+  assert.match(r.out.error, /第 1 步.*mutually exclusive/);
+});
+
+test('CLI check reports unreadable JSON', () => {
+  const r = checkPlan('{"steps": [');
+  assert.equal(r.code, 2, r.raw);
+  assert.equal(r.out.status, 'error');
+  assert.match(r.out.error, /cannot read plan/);
+});

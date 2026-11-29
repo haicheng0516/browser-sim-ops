@@ -63,6 +63,7 @@ Claude Code 和 Codex 都可读取本技能并通过其授权的 Shell 调用脚
 S="<本技能目录>/scripts/simops.mjs"
 node "$S" start --udid <UDID> --owner <任务名>     # 复用该 UDID 已有的 serve-sim；没有才启动一个，并登记占用
 node "$S" ax    --udid <UDID>                      # 读一次界面：一行一个元素 类型|label|id=..|x,y,w,h
+node "$S" check --plan plan.json                   # 离线检查计划格式，不碰设备、不加锁；通过退出 0，不通过退出 2 并给出步号、字段
 node "$S" run   --udid <UDID> --owner <任务名> --plan plan.json [--screenshot out.png]
 node "$S" stop  --udid <UDID> --owner <任务名>     # 释放；只关闭自己启动的 helper，并核实进程已退出
 node "$S" unlock --udid <UDID> --owner <任务名>    # 仅当命令被强杀留下锁、且持锁进程实例（PID+启动时间）已不存在时，移除该锁
@@ -80,7 +81,7 @@ node "$S" unlock --udid <UDID> --owner <任务名>    # 仅当命令被强杀留
 
 ### 3.3 写执行计划
 
-计划是 1–20 步的 JSON，只放**已经观察确认过**的步骤：
+计划是 1–20 步的 JSON，只放**已经观察确认过**的步骤；写完（含重装、改计划后）先 `check` 再 `run`，超过 20 步拆成两组、提交单独一组：
 
 ```json
 {
@@ -99,7 +100,7 @@ node "$S" unlock --udid <UDID> --owner <任务名>    # 仅当命令被强杀留
 
 - 动作：`tap`、`type`（仅美式键盘 ASCII）、`key`（enter/backspace/tab/escape/space）、`button`（当前仅 home）、`swipe`（`{"from":[x,y],"to":[x,y]}`，单位为点）、`wait`、`assert`。
 - 定位：`id`（最稳，优先）、`label`、`labelContains`、`value`，可加 `type`、`nth`。找不到、找到多个、被禁用、不在屏幕内都会直接报错，不猜。坐标 `{"x":..,"y":..}` 只在没有可用元素时用。
-- `tap`/`button`/`swipe`/`key` 必须写 `expect`：动作后要等到的明确状态（元素出现、`"gone": true` 消失，或 `{"foreground": bundleId}`）。不用固定 sleep。
+- `tap`/`button`/`swipe`/`key` 必须写 `expect`：动作后要等到的明确状态（元素出现、`"gone": true` 消失，或 `{"foreground": bundleId}`）。不用固定 sleep。优先等页面上看得见的文字或控件，不要只等页面根 id（如 `order.detail.page`）：根 id 不一定进无障碍树，页面到了也会超时。
 - `expect`/`wait`/`assert` 可以是一个条件，也可以是 1–8 个条件的数组（全部同时成立才算满足，例如“结果出现”且“加载遮罩消失”）。每个条件必须含 `id`、`label`、`labelContains`、`value`、`foreground` 之一，只允许这些键加 `type`/`nth`/`gone`；写错键名会直接拒绝整个计划。`foreground` 在单个条件对象里必须单独出现，需要和元素一起判断时放进数组。`nth` 为从 0 开始的匹配序号，`gone` 检查该序号是否不存在。
 - `stable_ms`（可选，0–10000，不超过 `timeout_ms`）：条件要在连续的有效读取中保持至少这么久才算满足；中途不成立就重新计时。用于转场时新旧页面同时出现、结果一闪而过、截图仍在 Loading 的场景。只看你写的条件，时钟、进度等无关元素变化不影响它；不写就是旧行为（第一次满足即返回）。哪些遮罩/HUD 必须消失由你写进条件，工具不猜。
 - `ax_ready_ms`（计划级，默认 5000）：App 已到前台但无障碍树还没有有效屏幕尺寸（冷启动常见）时，只读等待的上限。期间响应暂停；只有拿到有效快照才定位、点击；无效快照永远不能证明 `gone` 成立。到时间仍无效则报 `bad_snapshot` 失败。不会重启 App、模拟器、SpringBoard 或 helper。
@@ -115,6 +116,8 @@ node "$S" unlock --udid <UDID> --owner <任务名>    # 仅当命令被强杀留
 `run` 输出 JSON：`status`、每步耗时和 `observed`（验证强度、实际稳定时长）、读界面次数（`ax_invalid_reads` 为无效快照次数）、提交步骤的 `commit`、`warnings`、最终界面摘要。`actions_attempted` 是开始发送的输入步骤数，`actions` 是整串输入都已交给本地连接的步骤数；两者都**不**证明设备已处理输入，差值就是只发出一部分（如输入中被暂停、连接中断）的步骤，结果要看各步 `expect` 和最终摘要。`--screenshot` 在计划写明的终态观察完成后才截图；需要等转场或遮罩消失时，把条件和 `stable_ms` 写进最后一步，而不是加固定 sleep。
 
 最终摘要 `final`：`matched` 是命中最后一个已满足条件的元素（保留 `nth` 序号，最多 `summary_limit` 条；`matched_count` / `matched_omitted` 报告匹配总数和未展示数）；`elements` 按“命中元素 → 弹窗/HUD/加载类 → 可交互元素 → 其他”排序，只含屏幕内元素；屏幕外元素放在 `offscreen`（数量和前 10 条）；`truncated`/`omitted` 如实标出省略了多少，需要查看更多时用 `ax --limit 200`，该命令的屏幕内、屏幕外两组各最多返回指定条数；仍有省略时再按需增大 N（`ax --limit N`）。AX 里存在不代表画面上可见、未被遮挡或可点击。
+
+字段类型（取值前按此读，别当对象取 `.label`）：`final.elements`、`final.matched`、`final.offscreen.elements`、`warnings` 都是**字符串数组**，每项是一行 `类型|label|id=..|value=..|x,y,w,h`，要按 `|` 拆；`final.offscreen` 是对象 `{count, elements}`；`steps` 是对象数组（`i` 从 0 起，与 `error.step` 同一编号）；`error`、`commit` 是对象，只有 `error.candidates` 是元素对象数组（`type`、`label`、`id`、`frame`）。`final` 读取失败时只有 `final.error`。`ax` 输出与 `final` 同结构。`doctor` 的 `helper`、`ax`、`lease`、`paused` 在 `device` 下（只在带 `--udid` 时有），顶层只有 `node`、`xcode`、`booted`、`serve_sim`、`ready` 等。`check` 的 `steps` 是步数。
 
 | status | 退出码 | 怎么办 |
 |---|---|---|
