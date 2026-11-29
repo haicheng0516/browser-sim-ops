@@ -210,60 +210,71 @@ export function validatePlan(plan) {
   if (plan.summary_limit !== undefined && (!Number.isInteger(plan.summary_limit) || plan.summary_limit < 1 || plan.summary_limit > 200))
     throw new StepError('bad_plan', 'summary_limit must be an integer from 1 to 200');
   const steps = plan.steps;
-  if (!Array.isArray(steps) || steps.length === 0 || steps.length > MAX_STEPS)
-    throw new StepError('bad_plan', `steps must be 1–${MAX_STEPS} items`);
+  if (!Array.isArray(steps) || steps.length === 0)
+    throw new StepError('bad_plan', `steps must be an array of 1–${MAX_STEPS} items`, { field: 'steps' });
+  if (steps.length > MAX_STEPS)
+    throw new StepError('bad_plan', `steps has ${steps.length} items, must be 1–${MAX_STEPS}: split into two plans and put the commit step in its own plan (拆成两组，提交单独一组)`, { field: 'steps' });
+  // Messages name the step as in run output (0-based i) plus its 1-based position.
+  const at = i => `step ${i} (第 ${i + 1} 步)`;
+  const each = fn => steps.forEach((s, i) => {
+    try { fn(s, i); } catch (e) { if (e instanceof StepError && e.step === undefined) e.step = i; throw e; }
+  });
   let lastAction = -1;
-  steps.forEach((s, i) => {
-    const kinds = ACTIONS.filter(k => s && s[k] !== undefined);
-    if (kinds.length !== 1) throw new StepError('bad_plan', `step ${i}: exactly one of ${ACTIONS.join('/')}`);
+  each((s, i) => {
+    if (!s || Array.isArray(s) || typeof s !== 'object') throw new StepError('bad_plan', `${at(i)}: object required`);
+    const kinds = ACTIONS.filter(k => s[k] !== undefined);
+    if (kinds.length !== 1)
+      throw new StepError('bad_plan', `${at(i)}: exactly one of ${ACTIONS.join('/')} per step, found ${kinds.join('+') || 'none'}`, { field: kinds.join('+') || null });
     const kind = kinds[0];
-    if (Array.isArray(s) || typeof s !== 'object') throw new StepError('bad_plan', `step ${i}: object required`);
     const allowed = [kind, 'expect', 'commit', 'timeout_ms', 'settle_ms', 'stable_ms', 'label'];
-    if (Object.keys(s).some(k => !allowed.includes(k))) throw new StepError('bad_plan', `step ${i}: unknown step key`);
-    bounded(s.timeout_ms, `step ${i} timeout_ms`);
-    bounded(s.settle_ms, `step ${i} settle_ms`);
-    bounded(s.stable_ms, `step ${i} stable_ms`, 10000);
+    const extra = Object.keys(s).filter(k => !allowed.includes(k));
+    if (extra.length) throw new StepError('bad_plan', `${at(i)}: unknown step key(s) ${extra.join(', ')}`, { field: extra[0] });
+    bounded(s.timeout_ms, `${at(i)} timeout_ms`);
+    bounded(s.settle_ms, `${at(i)} settle_ms`);
+    bounded(s.stable_ms, `${at(i)} stable_ms`, 10000);
     if (s.stable_ms !== undefined) {
-      if (!s.expect && kind !== 'wait') throw new StepError('bad_plan', `step ${i}: stable_ms needs expect or wait`);
-      if (s.stable_ms > (s.timeout_ms ?? 5000)) throw new StepError('bad_plan', `step ${i}: stable_ms must not exceed timeout_ms`);
+      if (!s.expect && kind !== 'wait') throw new StepError('bad_plan', `${at(i)}: stable_ms needs expect or wait`);
+      if (s.stable_ms > (s.timeout_ms ?? 5000)) throw new StepError('bad_plan', `${at(i)}: stable_ms must not exceed timeout_ms`);
     }
-    if (s.commit !== undefined && typeof s.commit !== 'boolean') throw new StepError('bad_plan', `step ${i}: commit must be boolean`);
-    if (s.commit && ['wait', 'assert'].includes(kind)) throw new StepError('bad_plan', `step ${i}: commit must mark an action`);
+    if (s.commit !== undefined && typeof s.commit !== 'boolean') throw new StepError('bad_plan', `${at(i)}: commit must be boolean`);
+    if (s.commit && ['wait', 'assert'].includes(kind)) throw new StepError('bad_plan', `${at(i)}: commit must mark an action`);
     if (kind === 'type' && (typeof s.type !== 'string' || /[^\x20-\x7e\n\t]/.test(s.type) || s.type.length > 2000))
-      throw new StepError('bad_plan', `step ${i}: type supports at most 2000 US ASCII characters, newline and tab`);
+      throw new StepError('bad_plan', `${at(i)}: type supports at most 2000 US ASCII characters, newline and tab`);
     if (kind === 'key' && (typeof s.key !== 'string' || !['enter', 'return', 'escape', 'backspace', 'delete', 'tab', 'space'].includes(s.key.toLowerCase())))
-      throw new StepError('bad_plan', `step ${i}: unsupported key`);
-    if (kind === 'button' && s.button !== 'home') throw new StepError('bad_plan', `step ${i}: only button home is supported`);
+      throw new StepError('bad_plan', `${at(i)}: unsupported key`);
+    if (kind === 'button' && s.button !== 'home') throw new StepError('bad_plan', `${at(i)}: only button home is supported`);
     if (kind === 'swipe') {
       const v = s.swipe;
       if (!v || typeof v !== 'object' || Object.keys(v).some(k => !['from', 'to', 'ms'].includes(k)) ||
           ![v.from, v.to].every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)))
-        throw new StepError('bad_plan', `step ${i}: swipe requires numeric from/to point pairs`);
-      bounded(v.ms, `step ${i} swipe.ms`, 5000);
+        throw new StepError('bad_plan', `${at(i)}: swipe requires numeric from/to point pairs`);
+      bounded(v.ms, `${at(i)} swipe.ms`, 5000);
     }
     if (NEEDS_EXPECT.has(kind) && !s.expect)
-      throw new StepError('bad_plan', `step ${i}: ${kind} must declare expect (the state change to wait for)`);
+      throw new StepError('bad_plan', `${at(i)}: ${kind} must declare expect (the state change to wait for)`);
     if (kind !== 'wait' && kind !== 'assert') lastAction = i;
-    if (kind === 'wait' || kind === 'assert') checkConds(s[kind], `step ${i} ${kind}`);
-    if (s.expect !== undefined) checkConds(s.expect, `step ${i} expect`);
+    if (kind === 'wait' || kind === 'assert') checkConds(s[kind], `${at(i)} ${kind}`);
+    if (s.expect !== undefined) checkConds(s.expect, `${at(i)} expect`);
     if (kind === 'tap') {
       const sel = s.tap, hasText = sel && ['id', 'label', 'labelContains', 'value'].some(k => sel[k] != null);
       if (!hasText && !(sel && sel.x != null && sel.y != null))
-        throw new StepError('bad_plan', `step ${i}: tap needs id/label/labelContains/value or x+y`);
+        throw new StepError('bad_plan', `${at(i)}: tap needs id/label/labelContains/value or x+y`);
+      if (hasText && (sel.x != null || sel.y != null))
+        throw new StepError('bad_plan', `${at(i)} tap: element selector (id/label/labelContains/value) and coordinates x/y are mutually exclusive; use one`, { field: 'tap' });
       if (hasText) {
-        checkCond(sel, `step ${i} tap`);
-        if ('gone' in sel || 'foreground' in sel) throw new StepError('bad_plan', `step ${i}: tap needs an element selector`);
+        checkCond(sel, `${at(i)} tap`);
+        if ('gone' in sel || 'foreground' in sel) throw new StepError('bad_plan', `${at(i)}: tap needs an element selector`);
       } else if (Object.keys(sel).some(k => !['x', 'y'].includes(k)) || !Number.isFinite(sel.x) || !Number.isFinite(sel.y)) {
-        throw new StepError('bad_plan', `step ${i}: tap coordinates must be finite x/y numbers`);
+        throw new StepError('bad_plan', `${at(i)}: tap coordinates must be finite x/y numbers`);
       }
     }
   });
-  steps.forEach((s, i) => {
+  each((s, i) => {
     if (!s.commit) return;
-    if (!s.expect) throw new StepError('bad_plan', `step ${i}: commit step must declare expect`);
-    if (i !== lastAction) throw new StepError('bad_plan', `step ${i}: commit must be the last action in a plan`);
+    if (!s.expect) throw new StepError('bad_plan', `${at(i)}: commit step must declare expect`);
+    if (i !== lastAction) throw new StepError('bad_plan', `${at(i)}: commit must be the last action in a plan`);
     if (plan.strict_commit && verificationOf(s.expect) !== 'presence')
-      throw new StepError('bad_plan', `step ${i}: strict_commit needs an expect that observes a result element (not only foreground or gone)`);
+      throw new StepError('bad_plan', `${at(i)}: strict_commit needs an expect that observes a result element (not only foreground or gone)`);
   });
   return steps.map((s, i) => ({ ...s, kind: ACTIONS.find(k => s[k] !== undefined), index: i }));
 }

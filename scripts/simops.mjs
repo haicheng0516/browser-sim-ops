@@ -6,6 +6,7 @@
 //   simops.mjs doctor  [--udid U]
 //   simops.mjs start   --udid U --owner NAME
 //   simops.mjs ax      --udid U [--limit N]
+//   simops.mjs check   --plan FILE|-        (offline plan format check; no device, lease or lock)
 //   simops.mjs run     --udid U --owner NAME --plan FILE|- [--screenshot OUT.png] [--pause-file F]
 //   simops.mjs pause|resume --udid U
 //   simops.mjs stop    --udid U --owner NAME
@@ -406,18 +407,37 @@ async function cmdAx(o) {
   out({ foreground: fg.bundleId ?? null, ax_ms: Math.round(performance.now() - t0), ...summarize(flattenAx(raw), limit, null, limit) });
 }
 
+function readPlan(o) {
+  let plan;
+  try { plan = JSON.parse(o.plan === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(o.plan, 'utf8')); }
+  catch (e) { throw usage(`cannot read plan: ${e.message}`); }
+  if (!plan || typeof plan !== 'object' || Array.isArray(plan)) throw usage('plan must be an object');
+  return plan;
+}
+/** bad_plan -> usage error that keeps which step / field failed. */
+function planError(e) {
+  return Object.assign(usage(e.message), e.step !== undefined ? { step: e.step } : {}, e.field ? { field: e.field } : {});
+}
+
+/** Offline: the same validation run applies, without device, lease or lock. */
+function cmdCheck(o) {
+  need(o, 'plan');
+  const plan = readPlan(o);
+  if (o.udid && plan.udid && String(plan.udid).toUpperCase() !== o.udid) throw usage('plan.udid differs from --udid');
+  let steps;
+  try { steps = validatePlan({ ...plan, udid: o.udid ?? plan.udid ?? 'check' }); } catch (e) { throw planError(e); }
+  out({ status: 'ok', steps: steps.length, commit: steps.some(s => s.commit), strict_commit: plan.strict_commit === true });
+}
+
 /** Read and validate the plan before any lock is taken (stdin may block). */
 function preparePlan(o) {
   need(o, 'udid', 'owner', 'plan');
   if (typeof WebSocket !== 'function')
     throw Object.assign(new Error(`Node ${process.version} has no global WebSocket; Node 22 or newer is required`), { exit: EXIT.failed });
-  let plan;
-  try { plan = JSON.parse(o.plan === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(o.plan, 'utf8')); }
-  catch (e) { throw usage(`cannot read plan: ${e.message}`); }
-  if (!plan || typeof plan !== 'object' || Array.isArray(plan)) throw usage('plan must be an object');
+  const plan = readPlan(o);
   if (plan.udid && String(plan.udid).toUpperCase() !== o.udid) throw usage('plan.udid differs from --udid');
   plan.udid = o.udid;
-  try { validatePlan(plan); } catch (e) { throw usage(e.message); }
+  try { validatePlan(plan); } catch (e) { throw planError(e); }
   return plan;
 }
 
@@ -494,7 +514,7 @@ function cmdUnlock(o) {
   out(unlockStale(stateDir(), o.udid, o.owner, { alive, startOf: processStart, clock: START_CLOCK }));
 }
 
-const table = { doctor: cmdDoctor, start: cmdStart, ax: cmdAx, run: cmdRun, stop: cmdStop, unlock: cmdUnlock, pause: x => cmdPause(x, true), resume: x => cmdPause(x, false) };
+const table = { doctor: cmdDoctor, check: cmdCheck, start: cmdStart, ax: cmdAx, run: cmdRun, stop: cmdStop, unlock: cmdUnlock, pause: x => cmdPause(x, true), resume: x => cmdPause(x, false) };
 let untrap = null, releaseLock = null;
 try {
   if (o.err) throw o.err;
@@ -516,6 +536,6 @@ try {
     await withDeviceLock(stateDir(), o.udid, o._, o.owner, release => { releaseLock = release; return fn(o, plan); }, { started: processStart(process.pid), start_clock: START_CLOCK });
   } else await fn(o);
 } catch (e) {
-  out({ status: 'error', error: e.message, ...(e.holder ? { holder: e.holder } : {}), ...(e.reclaim ? { reclaim: e.reclaim } : {}), ...(e.reclaimed ? { reclaimed: e.reclaimed } : {}) });
+  out({ status: 'error', error: e.message, ...(e.step !== undefined ? { step: e.step } : {}), ...(e.field ? { field: e.field } : {}), ...(e.holder ? { holder: e.holder } : {}), ...(e.reclaim ? { reclaim: e.reclaim } : {}), ...(e.reclaimed ? { reclaimed: e.reclaimed } : {}) });
   process.exitCode = e.exit ?? EXIT.failed;
 } finally { untrap?.(); }
