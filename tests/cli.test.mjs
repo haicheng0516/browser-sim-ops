@@ -24,7 +24,24 @@ test('CLI uses the same command lock for lowercase/uppercase UDID, before touchi
     const extra = command === 'run' ? ['--plan', plan] : [];
     const r = run(command, '--udid', udid.toLowerCase(), '--owner', 'test', ...extra);
     assert.equal(r.status, 4, r.stdout + r.stderr);
+    assert.equal(JSON.parse(r.stdout).state, 'SIM_BUSY');
+    assert.match(r.stderr, new RegExp(`^SIM_BUSY ${udid}$`, 'm'));
   }
+}));
+
+test('CLI marks a device leased by another owner as SIM_BUSY; a missing lease is not busy', () => isolated((dir, run) => {
+  fs.writeFileSync(path.join(dir, 'leases', `${udid}.json`), JSON.stringify({ udid, owner: 'other', acquired_at: new Date().toISOString() }));
+  const plan = path.join(dir, 'plan.json');
+  fs.writeFileSync(plan, JSON.stringify({ steps: [{ assert: { label: 'Ready' } }] }));
+  const r = run('run', '--udid', udid, '--owner', 'me', '--plan', plan);
+  assert.equal(r.status, 4, r.stdout + r.stderr);
+  assert.equal(JSON.parse(r.stdout).state, 'SIM_BUSY');
+  assert.match(r.stderr, /^SIM_BUSY /m);
+  fs.rmSync(path.join(dir, 'leases', `${udid}.json`));
+  const missing = run('run', '--udid', udid, '--owner', 'me', '--plan', plan);
+  assert.equal(missing.status, 4, missing.stdout + missing.stderr);
+  assert.equal(JSON.parse(missing.stdout).state, undefined);
+  assert.doesNotMatch(missing.stderr, /SIM_BUSY/);
 }));
 
 test('CLI rejects a malformed later plan before connecting and releases command lock', () => isolated((dir, run) => {

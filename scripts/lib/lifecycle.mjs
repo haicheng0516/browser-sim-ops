@@ -13,7 +13,7 @@ function transition(base, udid, fn) {
   try { fs.mkdirSync(gate, { mode: 0o700 }); }
   catch (e) {
     if (e.code !== 'EEXIST') throw e;
-    throw Object.assign(new Error(`lock transition in progress or interrupted: ${gate}; retry after the command exits. If it persists, confirm all device commands have stopped before manually removing this gate`), { exit: 4 });
+    throw Object.assign(new Error(`lock transition in progress or interrupted: ${gate}; retry after the command exits. If it persists, confirm all device commands have stopped before manually removing this gate`), { exit: 4, busy: true });
   }
   try { return fn(path.join(dir, udid)); }
   finally { fs.rmdirSync(gate); }
@@ -27,7 +27,7 @@ export async function withDeviceLock(base, udid, command, owner, fn, instance = 
     try { fs.mkdirSync(lock, { mode: 0o700 }); }
     catch (e) {
       if (e.code !== 'EEXIST') throw e;
-      throw Object.assign(new Error(`device command in progress or stale lock: ${lock}; if its holder process has exited, run "unlock" as the same owner (it checks the holder first)`), { exit: 4 });
+      throw Object.assign(new Error(`device command in progress or stale lock: ${lock}; if its holder process has exited, run "unlock" as the same owner (it checks the holder first)`), { exit: 4, busy: true });
     }
     try {
       fs.writeFileSync(path.join(lock, 'holder.json'), JSON.stringify({ token, pid: process.pid, started: instance.started ?? null, start_clock: instance.start_clock ?? null, command, owner, at: new Date().toISOString() }), { mode: 0o600 });
