@@ -13,7 +13,7 @@
 //   simops.mjs unlock  --udid U --owner NAME   (only a lock whose holder process has exited)
 //
 // Exit codes: 0 ok, 1 failed, 2 usage/plan error, 3 unknown result (verify, do
-// not resend), 4 device busy/lease mismatch, 5 paused.
+// not resend), 4 device busy/lease mismatch (busy adds state SIM_BUSY + a stderr line), 5 paused.
 //
 // start/run reclaim another owner's lease only when it is provably abandoned
 // (see reclaimAbandoned); SIMOPS_RECLAIM_IDLE_MIN sets the idle window (default 30).
@@ -282,7 +282,7 @@ function reclaimAbandoned(o, lease, command) {
   const check = reclaimCheck(lease, { base: stateDir(), udid: o.udid, alive, startOf: processStart, clock: START_CLOCK, idleMs: idleWindowMs() });
   if (!check.ok)
     throw Object.assign(new Error(`device leased by "${lease.owner}" since ${lease.acquired_at}; not reclaimed because: ${check.failed.join('; ')}. Ask that owner to stop, do not take over`),
-      { exit: EXIT.busy, holder: lease, reclaim: { refused: check.failed, passed: check.passed } });
+      { exit: EXIT.busy, busy: true, holder: lease, reclaim: { refused: check.failed, passed: check.passed } });
   const reclaimed = { from_owner: lease.owner, lease_acquired_at: lease.acquired_at ?? null, helper_pid: lease.helper_pid, reasons: check.passed };
   // Record first: an unlogged takeover is not allowed.
   fs.appendFileSync(path.join(stateDir(), 'runs.jsonl'), JSON.stringify({
@@ -335,7 +335,7 @@ async function cmdStart(o) {
   need(o, 'udid', 'owner');
   if (!bootedDevices().some(d => d.udid === o.udid)) throw Object.assign(new Error(`simulator ${o.udid} is not booted`), { exit: EXIT.failed });
   const lf = leaseFile(o.udid);
-  const busy = l => Object.assign(new Error(`device leased by "${l.owner}" since ${l.acquired_at}; ask that owner to stop, do not take over`), { exit: EXIT.busy, holder: l });
+  const busy = l => Object.assign(new Error(`device leased by "${l.owner}" since ${l.acquired_at}; ask that owner to stop, do not take over`), { exit: EXIT.busy, busy: true, holder: l });
   let lease = readJson(lf), created = false, reclaimed = null;
   if (!lease && fs.existsSync(lf)) throw new Error('lease file is unreadable or invalid; inspect it before proceeding');
   if (lease && lease.owner !== o.owner) { reclaimed = reclaimAbandoned(o, lease, 'start'); lease = null; }
@@ -536,6 +536,8 @@ try {
     await withDeviceLock(stateDir(), o.udid, o._, o.owner, release => { releaseLock = release; return fn(o, plan); }, { started: processStart(process.pid), start_clock: START_CLOCK });
   } else await fn(o);
 } catch (e) {
-  out({ status: 'error', error: e.message, ...(e.step !== undefined ? { step: e.step } : {}), ...(e.field ? { field: e.field } : {}), ...(e.holder ? { holder: e.holder } : {}), ...(e.reclaim ? { reclaim: e.reclaim } : {}), ...(e.reclaimed ? { reclaimed: e.reclaimed } : {}) });
+  // 设备被别人占着或有命令在跑：写明 SIM_BUSY（JSON 的 state，外加 stderr 一行），调用方据此等着、空出后重试，不问人。
+  if (e.busy) process.stderr.write(`SIM_BUSY ${o.udid ?? ''}`.trim() + '\n');
+  out({ status: 'error', ...(e.busy ? { state: 'SIM_BUSY' } : {}), error: e.message, ...(e.step !== undefined ? { step: e.step } : {}), ...(e.field ? { field: e.field } : {}), ...(e.holder ? { holder: e.holder } : {}), ...(e.reclaim ? { reclaim: e.reclaim } : {}), ...(e.reclaimed ? { reclaimed: e.reclaimed } : {}) });
   process.exitCode = e.exit ?? EXIT.failed;
 } finally { untrap?.(); }

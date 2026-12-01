@@ -69,7 +69,7 @@ node "$S" stop  --udid <UDID> --owner <任务名>     # 释放；只关闭自己
 node "$S" unlock --udid <UDID> --owner <任务名>    # 仅当命令被强杀留下锁、且持锁进程实例（PID+启动时间）已不存在时，移除该锁
 ```
 
-- 设备被其他 owner 占用、或任何 owner 已有 `start/run/stop` 命令持锁时直接拒绝（退出码 4）：不接管、不抢占，去找占用方。
+- 设备被其他 owner 占用、或任何 owner 已有 `start/run/stop` 命令持锁时直接拒绝（退出码 4）：不接管、不抢占。这时输出 JSON 带 `"state": "SIM_BUSY"`，stderr 另有一行 `SIM_BUSY <UDID>`；调用方写出这个状态就停下，不问人，由总控等设备空出后自动重试。没有自己的占用（`no lease`）、释放别人的占用这类退出码 4 不算被占，不带这个状态。
 - 唯一例外是无主占用自动收回：`start` / `run` 遇到别的 owner 的占用，四条全满足才收回再继续：①该占用登记的 helper 已确认不在（PID 不存在，或同 PID 的启动时间已变；判断不了不收，没有 `helper_pid` 的旧格式或借用 helper 的占用按判断不了处理）；②该 owner 没有任何命令锁；③该 owner 在 `runs.jsonl` 里最近一段时间没有动作；④占用登记也超过同样时长。时长默认 30 分钟，可用 `SIMOPS_RECLAIM_IDLE_MIN`（分钟）调整。收回时输出 `reclaimed`（原 owner、登记时间、helper PID、理由），并在 `runs.jsonl` 记一行 `event: "reclaim"`（含原占用全文）；`run` 收回后新占用只借用现有 helper。不满足就照旧拒绝，`reclaim.refused` 列出不满足的条。不要用别人的 owner 名去 `stop` 或 `unlock`。
 - `stop` 只停止本 owner 启动的 helper：发信号前核对可执行位置或 Node、Python、sh/bash/zsh 紧随其后的脚本位置中的完整 `serve-sim` / `serve-sim.js` 路径，或该位置中的 lease 自定义包装路径及完整 UDID 参数（不把后续数据参数当作程序；解释器选项、路径引号等不明确格式拒绝）；登记过启动时间则必须可比且相同，随后核实进程退出。启动路径保存在原 lease，后续不依赖 `SIMOPS_SERVE_SIM` 仍然存在。PID 不存在或可比启动时间不同才视为原 helper 已退出；存活进程身份无法确认、时间不可读或不可比时保留 lease 并报错，旧 lease 同样保守处理。借用的 helper 不关闭；再次 `start` 也不得丢掉自己登记的存活 helper 的清理责任。
 - 命令锁只协调本脚本且同状态目录的进程，不限制外部工具；使用其他工具前也须确认设备占用与交接。命令被强杀（SIGKILL、崩溃）可能留下锁：由同一 owner 运行 `unlock`，它按进程实例判断（PID 加进程启动时间）：只有持锁进程已退出、或该 PID 已被系统分给启动时间不同的新进程时才移除；无法比较时拒绝；不看命令行名称，也不按锁存在时长接管；移除后先核清上一次 `run` 最后一个动作的结果，再继续。获取、恢复和释放共用短时同步门闩，释放还核对本次 token。若遗留 `.transition`，不自动恢复；须确认该设备所有命令已停止，再人工移除门闩。升级前结束旧版本命令，不混用版本。
@@ -125,7 +125,7 @@ node "$S" unlock --udid <UDID> --owner <任务名>    # 仅当命令被强杀留
 | `failed` | 1 | 后续步骤都没执行。看 `error.step` 和最终摘要，重新观察后再计划，**不要原样重跑** |
 | `unknown` | 3 | 提交已发出但没看到结果：只读回原动作的结果（刷新列表、查记录），**绝不重发** |
 | `error` | 2 | 参数或计划写错，一步都没执行 |
-| `error` | 4 | 设备被占用或有命令锁；根据错误信息核实占用方 |
+| `error` | 4 | 设备被占用或有命令锁（带 `state: SIM_BUSY`）：停下等空出后重试，不问人；不带这个状态的按错误信息处理 |
 | `paused` | 5 | 用户暂停或第一次中断；检查 `stopped_before` / `error.step`；定位、等待、长输入、滑动中都会停下；`error.action_sent: true` 表示该步输入已发出、无法撤回；`error.partial: true` 表示只发出了一部分（例如文本只输入了前半段），这时**不能**从 `stopped_before` 直接续跑，要先观察界面、再决定如何补齐或撤回 |
 
 ## 4. 合并与停止的边界
