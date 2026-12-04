@@ -41,6 +41,7 @@ cp.execFileSync = (cmd, args, opts = {}) => {
     }
     return (cfg.args ?? {})[pid] ?? 'node /x/serve-sim/dist/serve-sim.js --detach';
   }
+  if (cmd === 'xcrun') log({ xcrun: args });
   if (cmd === 'xcrun' && cfg.booted) return JSON.stringify({ devices: { r: [{ udid: cfg.udid, state: 'Booted' }] } });
   throw new Error('no host tools in this fixture: ' + cmd);
 };
@@ -91,9 +92,10 @@ function fixture({ lease = { udid: UDID, owner: 't' }, helper = { device: UDID, 
     plan: steps => { const p = path.join(dir, 'plan.json'); fs.writeFileSync(p, JSON.stringify({ steps })); return p; },
     launch: args => {
       const child = spawn(process.execPath, ['--import', path.join(dir, 'pre.mjs'), script, ...args], { env: f.env, stdio: ['pipe', 'pipe', 'pipe'] });
-      let out = '';
+      let out = '', err = '';
+      child.stderr.on('data', d => { err += d; });
       child.stdout.on('data', d => { out += d; });
-      const done = new Promise(r => child.on('exit', (code, signal) => r({ code, signal, out, json: () => JSON.parse(out) })));
+      const done = new Promise(r => child.on('exit', (code, signal) => r({ code, signal, out, err, json: () => JSON.parse(out) })));
       const running = { child, done };
       children.add(running);
       return running;
@@ -500,3 +502,88 @@ test('helper identity recognises direct executables and supported interpreter sc
     assert.deepEqual(f.entries().filter(e => e.signal).map(e => e.pid), [4242], args);
   }
 }));
+
+const taskArgs = (cmd, owner = 't', note = 'XCTest', ...extra) =>
+  [cmd, '--udid', UDID, '--owner', owner, '--note', note, ...extra];
+const leaseOf = f => JSON.parse(fs.readFileSync(f.leaseFile, 'utf8'));
+
+test('shutdown device: hold, reenter, refuse conflicts, release and hand over without host tools', () =>
+  withFixture({ lease: null, helper: null, cfg: { alive: [process.pid, 99] } }, async f => {
+    const first = await f.launch(taskArgs('hold')).done;
+    assert.equal(first.code, 0, first.out);
+    assert.equal(first.out.trim().split('\n').length, 1);
+    assert.deepEqual(first.json(), { ok: true, udid: UDID, owner: 't', note: 'XCTest', work: '', reentered: false });
+    const lease = leaseOf(f);
+    assert.equal(lease.started_helper, false);
+    assert.equal(lease.helper_pid, null);
+    assert.equal(lease.holder_pid, process.pid);
+    assert.equal(lease.holder_started, 'Thu Jan  1 00:00:00 2026');
+    const again = await f.launch(taskArgs('hold', 't', 'XCTest', '--holder-pid', '99')).done;
+    assert.equal(again.json().reentered, true);
+    assert.deepEqual(leaseOf(f), { ...lease, holder_pid: 99 });
+    for (const args of [['other'], ['t', 'install'], ['t', 'XCTest', '--work', '2']]) {
+      const conflict = await f.launch(taskArgs('hold', ...args)).done;
+      assert.equal(conflict.code, 4);
+      assert.equal(conflict.err.trim(), 'SIM_BUSY ' + UDID);
+      assert.equal(conflict.json().state, 'SIM_BUSY');
+      assert.equal(conflict.json().holder.owner, 't');
+      assert.equal(conflict.json().holder.note, 'XCTest');
+      const release = await f.launch(taskArgs('release', ...args)).done;
+      assert.equal(release.code, 0);
+      assert.deepEqual(release.json(), { ok: true, released: false, reason: 'task_mismatch' });
+      assert.deepEqual(leaseOf(f), { ...lease, holder_pid: 99 });
+    }
+    assert.equal((await f.launch(taskArgs('release')).done).json().released, true);
+    assert.equal(fs.existsSync(f.leaseFile), false);
+    assert.equal((await f.launch(taskArgs('release')).done).json().reason, 'no_lease');
+    assert.equal((await f.launch(taskArgs('hold', 'other')).done).code, 0);
+    assert.equal((await f.launch(taskArgs('release', 'other')).done).json().released, true);
+    assert.deepEqual(f.entries(), []);
+  }));
+
+test('hold and release restore a view lease; start and stop preserve a task on that view', () => {
+  const view = { udid: UDID, owner: 't', started_helper: true, helper_pid: 4242, acquired_at: 'original' };
+  return withFixture({ lease: view, cfg: { alive: [process.pid, 4242], booted: true } }, async f => {
+    const hold = taskArgs('hold', 't', 'install', '--work', 'W1');
+    const release = taskArgs('release', 't', 'install', '--work', 'W1');
+    assert.equal((await f.launch(hold).done).code, 0);
+    assert.equal((await f.launch(release).done).json().released, true);
+    assert.deepEqual(leaseOf(f), view);
+    assert.equal((await f.launch(hold).done).code, 0);
+    const task = leaseOf(f);
+    for (const cmd of ['start', 'stop']) {
+      const r = await f.launch([cmd, '--udid', UDID, '--owner', 't']).done;
+      assert.equal(r.code, 0, r.out);
+      for (const k of ['acquired_at', 'note', 'work', 'holder_pid', 'holder_started'])
+        assert.equal(leaseOf(f)[k], task[k]);
+    }
+    assert.equal(leaseOf(f).started_helper, false);
+    assert.equal(leaseOf(f).helper_pid, null);
+    assert.deepEqual(f.entries().filter(e => e.signal).map(e => e.pid), [4242]);
+    assert.equal((await f.launch(release).done).json().released, true);
+    assert.equal(fs.existsSync(f.leaseFile), false);
+  });
+});
+
+test('hold rejects an empty note, invalid pid or unreadable holder start before altering a lease', () =>
+  withFixture({ cfg: { psFails: true } }, async f => {
+    const before = leaseOf(f);
+    for (const [note, pid, code] of [[' ', '4242', 2], ['job', '1', 2], ['job', '4242', 1]]) {
+      assert.equal((await f.launch(taskArgs('hold', 't', note, '--holder-pid', pid)).done).code, code);
+      assert.deepEqual(leaseOf(f), before);
+    }
+  }));
+
+test('failed reclaim audit preserves the task; release discards a recycled helper PID', async () => {
+  const lease = { owner: 't', udid: UDID, note: 'XCTest', work: '', holder_pid: 99, holder_started: 'exited',
+    started_helper: true, helper_pid: 4242, helper_started: 'previous instance', start_clock: 'ps-lstart/C/UTC0' };
+  await withFixture({ lease, cfg: { alive: [4242, process.pid] } }, async f => {
+    fs.mkdirSync(path.join(f.dir, 'runs.jsonl'));
+    const reclaim = await f.launch(taskArgs('hold', 'other')).done;
+    assert.equal(reclaim.code, 1);
+    assert.deepEqual(leaseOf(f), lease);
+    assert.equal((await f.launch(taskArgs('release')).done).json().released, true);
+    assert.equal(fs.existsSync(f.leaseFile), false);
+    assert.deepEqual(f.entries(), []);
+  });
+});
