@@ -65,6 +65,7 @@ function fixture(fn) {
       const plan = path.join(dir, 'plan.json');
       fs.writeFileSync(plan, JSON.stringify({ steps: [{ assert: { label: 'Ready' } }] }));
       const extra = command === 'run' ? ['--plan', plan] : [];
+      if (command === 'hold') extra.push('--note', 'install', '--holder-pid', '456');
       const result = spawnSync(process.execPath, ['--import', preload, script, command, '--udid', udid, '--owner', owner, ...extra], {
         env: { ...process.env, SIMOPS_RECLAIM_IDLE_MIN: '', ...env, TMPDIR: dir, TMP: dir, TEMP: dir, SIMOPS_STATE_DIR: state,
           FAKE_CFG: JSON.stringify({ alive, lstart }) },
@@ -154,4 +155,42 @@ test('run reclaims the same way and then holds the lease itself', () => fixture(
   assert.equal(JSON.parse(r.after).owner, 'new');
   assert.equal(r.log[0].event, 'reclaim');
   assert.equal(r.log[0].command, 'run');
+}));
+
+test('hold, start and run reclaim only an exited or recycled task holder, even with recent activity', () => fixture(run => {
+  const task = { owner: 'old', udid, acquired_at: ago(0), started_helper: false, helper_pid: null,
+    note: 'XCTest', work: 'W', holder_pid: 123, holder_started: START };
+  for (const command of ['hold', 'start', 'run']) {
+    const input = { lease: task, runs: [{ at: ago(0), owner: 'old' }], command };
+    const busy = run({ ...input, alive: [123, 456] });
+    assert.equal(busy.status, 4);
+    assert.equal(busy.out.state, 'SIM_BUSY');
+    assert.equal(busy.before, busy.after);
+    assert.deepEqual(busy.log, []);
+    for (const host of [{ alive: [456] }, { alive: [123, 456], lstart: { 123: 'new instance' } }]) {
+      const r = run({ ...input, ...host, ...(command === 'run' && { helper: null }) });
+      assert.equal(r.status, command === 'run' ? 1 : 0, r.stdout);
+      assert.equal(r.out.reclaimed.from_owner, 'old');
+      assert.equal(JSON.parse(r.after).owner, 'new');
+      assert.equal(r.log.length, 1);
+      assert.equal(r.log[0].event, 'reclaim');
+      assert.deepEqual(r.log[0].previous_lease, task);
+    }
+  }
+}));
+
+test('hold checks the existing task before the new holder and audits a same-owner task change', () => fixture(run => {
+  const lease = { owner: 'old', udid, acquired_at: ago(1), started_helper: false, helper_pid: null,
+    note: 'XCTest', work: 'W', holder_pid: 123, holder_started: START };
+  const input = { lease, owner: 'old', command: 'hold' };
+  const busy = run({ ...input, alive: [123] }); // requesting PID 456 cannot be inspected
+  assert.equal(busy.status, 4);
+  assert.equal(busy.out.holder.note, 'XCTest');
+  assert.equal(busy.before, busy.after);
+  const r = run(input);
+  assert.equal(r.status, 0);
+  assert.equal(r.out.reentered, false);
+  assert.deepEqual(r.log[0].previous_lease, lease);
+  assert.equal(JSON.parse(r.after).note, 'install');
+  assert.notEqual(JSON.parse(r.after).acquired_at, lease.acquired_at);
 }));

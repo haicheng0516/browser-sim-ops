@@ -62,6 +62,8 @@ Claude Code 和 Codex 都可读取本技能并通过其授权的 Shell 调用脚
 ```bash
 S="<本技能目录>/scripts/simops.mjs"
 node "$S" start --udid <UDID> --owner <任务名>     # 复用该 UDID 已有的 serve-sim；没有才启动一个，并登记占用
+node "$S" hold --udid <UDID> --owner <任务名> --note <任务说明> [--work <作业号>] [--holder-pid <PID>]
+node "$S" release --udid <UDID> --owner <任务名> --note <任务说明> [--work <作业号>]
 node "$S" ax    --udid <UDID>                      # 读一次界面：一行一个元素 类型|label|id=..|x,y,w,h
 node "$S" check --plan plan.json                   # 离线检查计划格式，不碰设备、不加锁；通过退出 0，不通过退出 2 并给出步号、字段
 node "$S" run   --udid <UDID> --owner <任务名> --plan plan.json [--screenshot out.png]
@@ -69,12 +71,14 @@ node "$S" stop  --udid <UDID> --owner <任务名>     # 释放；只关闭自己
 node "$S" unlock --udid <UDID> --owner <任务名>    # 仅当命令被强杀留下锁、且持锁进程实例（PID+启动时间）已不存在时，移除该锁
 ```
 
-- 设备被其他 owner 占用、或任何 owner 已有 `start/run/stop` 命令持锁时直接拒绝（退出码 4）：不接管、不抢占。这时输出 JSON 带 `"state": "SIM_BUSY"`，stderr 另有一行 `SIM_BUSY <UDID>`；调用方写出这个状态就停下，不问人，由总控等设备空出后自动重试。没有自己的占用（`no lease`）、释放别人的占用这类退出码 4 不算被占，不带这个状态。
-- 唯一例外是无主占用自动收回：`start` / `run` 遇到别的 owner 的占用，四条全满足才收回再继续：①该占用登记的 helper 已确认不在（PID 不存在，或同 PID 的启动时间已变；判断不了不收，没有 `helper_pid` 的旧格式或借用 helper 的占用按判断不了处理）；②该 owner 没有任何命令锁；③该 owner 在 `runs.jsonl` 里最近一段时间没有动作；④占用登记也超过同样时长。时长默认 30 分钟，可用 `SIMOPS_RECLAIM_IDLE_MIN`（分钟）调整。收回时输出 `reclaimed`（原 owner、登记时间、helper PID、理由），并在 `runs.jsonl` 记一行 `event: "reclaim"`（含原占用全文）；`run` 收回后新占用只借用现有 helper。不满足就照旧拒绝，`reclaim.refused` 列出不满足的条。不要用别人的 owner 名去 `stop` 或 `unlock`。
+- 只装包或跑 XCTest 时用 `hold` 登记，关机也可用。默认以调用方父进程为占用方；经短命包装进程调用时，传实际任务的 `--holder-pid`。同 owner、note、work 可重入，work 默认空串。用相同三项 `release`，无登记或不匹配时退出 0 并返回 `released:false` 和原因。
+- 同 owner 的画面和任务可并存。`start/stop` 管 helper，`stop` 保留任务登记；`release` 归还任务，保留仍活着的自有 helper 登记。
+- 登记冲突或设备命令锁被占时退出 4，stdout JSON 带 `state:"SIM_BUSY"`，stderr 一行 `SIM_BUSY <UDID>`。登记冲突另带 `holder.owner`、`holder.note`。调用方等待设备空出后重试。
+- `hold/start/run` 收回前先在 `runs.jsonl` 写 `event:"reclaim"` 和原登记。任务进程已退出或 PID 启动时间已变即可收回；存活或无法确认时保留。无 holder_pid 的旧登记仍须同时满足：已确认原 helper 退出、原 owner 无命令锁、最近无活动、登记已过空闲窗口（默认 30 分钟，由 `SIMOPS_RECLAIM_IDLE_MIN` 设置）。成功报告 `reclaimed`，拒绝原因见 `reclaim.refused`。
 - `stop` 只停止本 owner 启动的 helper：发信号前核对可执行位置或 Node、Python、sh/bash/zsh 紧随其后的脚本位置中的完整 `serve-sim` / `serve-sim.js` 路径，或该位置中的 lease 自定义包装路径及完整 UDID 参数（不把后续数据参数当作程序；解释器选项、路径引号等不明确格式拒绝）；登记过启动时间则必须可比且相同，随后核实进程退出。启动路径保存在原 lease，后续不依赖 `SIMOPS_SERVE_SIM` 仍然存在。PID 不存在或可比启动时间不同才视为原 helper 已退出；存活进程身份无法确认、时间不可读或不可比时保留 lease 并报错，旧 lease 同样保守处理。借用的 helper 不关闭；再次 `start` 也不得丢掉自己登记的存活 helper 的清理责任。
 - 命令锁只协调本脚本且同状态目录的进程，不限制外部工具；使用其他工具前也须确认设备占用与交接。命令被强杀（SIGKILL、崩溃）可能留下锁：由同一 owner 运行 `unlock`，它按进程实例判断（PID 加进程启动时间）：只有持锁进程已退出、或该 PID 已被系统分给启动时间不同的新进程时才移除；无法比较时拒绝；不看命令行名称，也不按锁存在时长接管；移除后先核清上一次 `run` 最后一个动作的结果，再继续。获取、恢复和释放共用短时同步门闩，释放还核对本次 token。若遗留 `.transition`，不自动恢复；须确认该设备所有命令已停止，再人工移除门闩。升级前结束旧版本命令，不混用版本。
-- 临时计划创建时立即设置成功、失败、中断都执行的清理；保留持久证据。收尾执行 `stop` 并检查结果，失败时不能删除 lease 伪装释放。
-- `start/run/stop` 持锁期间收到 SIGINT/SIGTERM 不会被直接杀掉：`run` 在下一个检查点按暂停处理，其余命令完成当前有上限的操作，然后输出结果、关闭 WebSocket、移除信号监听并释放锁。计划在加锁前读取，读计划时被中断不会留下锁。**第二次**中断立即退出：只移除本进程持有的锁，`run` 以退出码 3（结果未知）结束，lease 和启动中的状态原样保留待核验。`ax` 只作限时 HTTP 读取，不建立 WebSocket。helper 和 lease 保留到显式 `stop`。
+- 临时计划创建时立即设置成功、失败、中断都执行的清理；保留持久证据。收尾执行对应的 `stop` 或 `release` 并检查结果，失败时不能删除 lease 伪装释放。
+- `start/run/stop` 持锁期间收到 SIGINT/SIGTERM 不会被直接杀掉：`run` 在下一个检查点按暂停处理，其余命令完成当前有上限的操作，然后输出结果、关闭 WebSocket、移除信号监听并释放锁。计划在加锁前读取，读计划时被中断不会留下锁。**第二次**中断立即退出：只移除本进程持有的锁，`run` 以退出码 3（结果未知）结束，lease 和启动中的状态原样保留待核验。`ax` 只作限时 HTTP 读取，不建立 WebSocket。
 - `stop` 不关闭模拟器设备、Simulator 客户端或浏览器页。本脚本不创建模拟器或浏览器页；参考版 serve-sim 启动 helper 时可能唤起 Simulator 客户端。客户端页面由实际浏览器/镜像工具管理，不能把停止 helper 当成全部内存已释放。
 - 多会话并发资源上限由调用方统一控制；本技能只协调同一状态目录内的同一 UDID，不限制其他工具或其他状态目录。
 - 不关闭、不重启其他任务的模拟器、App 或服务。
@@ -141,7 +145,7 @@ node "$S" unlock --udid <UDID> --owner <任务名>    # 仅当命令被强杀留
 ## 5. 环境问题与停止条件
 
 - serve-sim 0.1.48 是本适配的参考版本。`doctor` 只检查依赖/健康，不验收内部输入协议；首次在非业务测试页核验观察、输入、终态和释放。
-- 输入没有生效时先核实环境与前台，不能把事件发送成功当输入成功。涉及重启 SpringBoard、关闭 App 的 `repair-input` 会破坏现场，须有当前用户授权且确认设备归属。
+- 输入没有生效时先核实环境与前台，不能把事件发送成功当输入成功。
 - IDB、AXe 或其他工具并非本技能依赖，兼容性由实际版本和运行验证决定。不得因为首调用超时就重发可能已执行的输入；只读操作也需先诊断再决定是否重试。
 - 启动结果未知、helper 不健康、身份变化、锁冲突：保留记录并停止，核实原进程和原动作，禁止循环重启或抢占。
 

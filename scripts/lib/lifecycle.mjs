@@ -102,6 +102,18 @@ export async function stopOwnedHelper(lease, { alive, identity, readState, termi
 export function reclaimCheck(lease, { base, udid, alive, startOf, clock, idleMs, now = Date.now() }) {
   const passed = [], failed = [];
   const check = (ok, why) => (ok ? passed : failed).push(why);
+  if (lease.holder_pid != null) {
+    const pid = lease.holder_pid;
+    if (!Number.isInteger(pid) || pid <= 1 || pid > 2147483647) check(false, 'invalid holder_pid');
+    else if (!alive(pid)) check(true, `holder pid ${pid} has exited`);
+    else {
+      const started = startOf(pid);
+      if (!lease.holder_started || !started) check(false, `cannot compare start time of holder pid ${pid}`);
+      else if (started !== lease.holder_started) check(true, `holder pid ${pid} now belongs to a newer process`);
+      else check(false, `holder pid ${pid} is still running`);
+    }
+    return { ok: !failed.length, passed, failed };
+  }
   // 1. the helper this lease registered is confirmed gone
   const pid = lease.helper_pid;
   if (lease.start_pending) check(false, 'helper start outcome is unknown (start_pending)');

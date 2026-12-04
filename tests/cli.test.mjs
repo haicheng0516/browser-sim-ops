@@ -20,8 +20,9 @@ test('CLI uses the same command lock for lowercase/uppercase UDID, before touchi
   fs.mkdirSync(path.join(dir, 'locks', udid), { recursive: true });
   const plan = path.join(dir, 'plan.json');
   fs.writeFileSync(plan, JSON.stringify({ steps: [{ assert: { label: 'Ready' } }] }));
-  for (const command of ['start', 'run', 'stop']) {
+  for (const command of ['start', 'run', 'stop', 'hold', 'release']) {
     const extra = command === 'run' ? ['--plan', plan] : [];
+    if (command === 'hold' || command === 'release') extra.push('--note', 'test');
     const r = run(command, '--udid', udid.toLowerCase(), '--owner', 'test', ...extra);
     assert.equal(r.status, 4, r.stdout + r.stderr);
     assert.equal(JSON.parse(r.stdout).state, 'SIM_BUSY');
@@ -83,7 +84,7 @@ test('CLI check accepts a valid plan and reports steps/commit', () => {
     { tap: { label: 'Submit' }, commit: true, expect: { label: 'Done' } },
   ] });
   assert.equal(r.code, 0, r.raw);
-  assert.deepEqual(r.out, { status: 'ok', steps: 2, commit: true, strict_commit: true });
+  assert.deepEqual(r.out, { status: 'ok', steps: 2, commit: true, strict_commit: true, note: '没有校验设备号' });
 });
 
 test('CLI check rejects more than 20 steps with a split hint', () => {
@@ -107,3 +108,27 @@ test('CLI check reports unreadable JSON', () => {
   assert.equal(r.out.status, 'error');
   assert.match(r.out.error, /cannot read plan/);
 });
+
+test('check and run validate CLI and plan UDIDs with the same errors', () => isolated((dir, run) => {
+  const file = path.join(dir, 'plan.json');
+  const steps = [{ assert: { label: 'Ready' } }];
+  for (const [cli, planId, expected] of [
+    ['bad', udid, /8-4-4-4-12/], [udid, 'bad', /8-4-4-4-12/], [udid, '', /8-4-4-4-12/],
+    [udid, udid.replace('A', 'B'), /differs/],
+  ]) {
+    fs.writeFileSync(file, JSON.stringify({ steps, udid: planId }));
+    const check = run('check', '--udid', cli, '--plan', file);
+    const exec = run('run', '--udid', cli, '--owner', 'test', '--plan', file);
+    assert.equal(check.status, 2);
+    assert.equal(exec.status, 2);
+    assert.equal(check.stdout, exec.stdout);
+    assert.match(JSON.parse(check.stdout).error, expected);
+  }
+  fs.writeFileSync(file, JSON.stringify({ steps, udid: 'bad' }));
+  assert.equal(run('check', '--plan', file).status, 2);
+  fs.writeFileSync(file, JSON.stringify({ steps, udid: udid.toLowerCase() }));
+  assert.equal(JSON.parse(run('check', '--plan', file).stdout).udid, udid);
+  fs.writeFileSync(file, JSON.stringify({ steps }));
+  assert.equal(JSON.parse(run('check', '--plan', file, '--udid', udid).stdout).udid, udid);
+  assert.equal(fs.existsSync(path.join(dir, 'locks')), false);
+}));

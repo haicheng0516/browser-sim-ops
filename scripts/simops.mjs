@@ -5,8 +5,10 @@
 //
 //   simops.mjs doctor  [--udid U]
 //   simops.mjs start   --udid U --owner NAME
+//   simops.mjs hold    --udid U --owner NAME --note N [--work W] [--holder-pid PID]
+//   simops.mjs release --udid U --owner NAME --note N [--work W]
 //   simops.mjs ax      --udid U [--limit N]
-//   simops.mjs check   --plan FILE|-        (offline plan format check; no device, lease or lock)
+//   simops.mjs check   --plan FILE|- [--udid U]        (offline plan format check; no device, lease or lock)
 //   simops.mjs run     --udid U --owner NAME --plan FILE|- [--screenshot OUT.png] [--pause-file F]
 //   simops.mjs pause|resume --udid U
 //   simops.mjs stop    --udid U --owner NAME
@@ -15,8 +17,8 @@
 // Exit codes: 0 ok, 1 failed, 2 usage/plan error, 3 unknown result (verify, do
 // not resend), 4 device busy/lease mismatch (busy adds state SIM_BUSY + a stderr line), 5 paused.
 //
-// start/run reclaim another owner's lease only when it is provably abandoned
-// (see reclaimAbandoned); SIMOPS_RECLAIM_IDLE_MIN sets the idle window (default 30).
+// hold/start/run reclaim conflicting leases only when provably abandoned
+// (see reclaimReasons); SIMOPS_RECLAIM_IDLE_MIN sets the idle window (default 30).
 
 import { spawnSync, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -33,11 +35,14 @@ const EXIT = { ok: 0, failed: 1, usage: 2, unknown: 3, busy: 4, paused: 5 };
 function parseArgs(argv) {
   const [cmd, ...rest] = argv;
   const o = { _: cmd };
+  const options = ['udid', 'owner', 'plan', 'screenshot', 'pause-file', 'limit'];
+  if (cmd === 'hold' || cmd === 'release') options.push('note', 'work');
+  if (cmd === 'hold') options.push('holder-pid');
   for (let i = 0; i < rest.length; i++) {
     const k = rest[i];
     if (!k.startsWith('--')) throw usage(`unexpected argument ${k}`);
     const key = k.slice(2);
-    if (!['udid', 'owner', 'plan', 'screenshot', 'pause-file', 'limit'].includes(key) || Object.hasOwn(o, key)) throw usage(`unknown or duplicate option ${k}`);
+    if (!options.includes(key) || Object.hasOwn(o, key)) throw usage(`unknown or duplicate option ${k}`);
     const next = rest[i + 1];
     if (next === undefined || next.startsWith('--')) throw usage(`${k} requires a value`);
     else { o[key] = next; i++; }
@@ -45,9 +50,15 @@ function parseArgs(argv) {
   return o;
 }
 function usage(msg) { return Object.assign(new Error(msg), { exit: EXIT.usage }); }
-function out(obj) { process.stdout.write(JSON.stringify(obj, null, 2) + '\n'); }
+function out(obj) { process.stdout.write(JSON.stringify(obj, null, ['hold', 'release'].includes(process.argv[2]) ? 0 : 2) + '\n'); }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const need = (o, ...keys) => keys.forEach(k => { if (!o[k] || o[k] === true) throw usage(`--${k} is required`); });
+
+function normalizeUdid(value) {
+  if (typeof value !== 'string' || !/^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$/i.test(value))
+    throw usage('--udid must be a simulator UDID (8-4-4-4-12 hex)');
+  return value.toUpperCase();
+}
 
 // ---------- local state (outside any repo) ----------
 
@@ -269,26 +280,26 @@ async function openTransport(h, pausePath) {
 }
 
 // ---------- reclaiming an abandoned lease ----------
-// Another owner's lease is taken over only when its registered helper is
-// confirmed gone, that owner holds no command lock, has no run within the idle
-// window and the lease itself is older than that window. Called with this
-// device's command lock held, so no other simops command can change the lease.
+// Called under the device command lock. Record the previous lease before replacing it.
 const DEFAULT_IDLE_MIN = 30;
 function idleWindowMs() {
   const raw = process.env.SIMOPS_RECLAIM_IDLE_MIN;
   return (raw === undefined || raw === '' ? DEFAULT_IDLE_MIN : Number(raw)) * 60000;
 }
-function reclaimAbandoned(o, lease, command) {
+function reclaimReasons(o, lease) {
   const check = reclaimCheck(lease, { base: stateDir(), udid: o.udid, alive, startOf: processStart, clock: START_CLOCK, idleMs: idleWindowMs() });
   if (!check.ok)
-    throw Object.assign(new Error(`device leased by "${lease.owner}" since ${lease.acquired_at}; not reclaimed because: ${check.failed.join('; ')}. Ask that owner to stop, do not take over`),
-      { exit: EXIT.busy, busy: true, holder: lease, reclaim: { refused: check.failed, passed: check.passed } });
-  const reclaimed = { from_owner: lease.owner, lease_acquired_at: lease.acquired_at ?? null, helper_pid: lease.helper_pid, reasons: check.passed };
+    throw Object.assign(new Error(`device leased by "${lease.owner}" since ${lease.acquired_at}; not reclaimed because: ${check.failed.join('; ')}. Wait for the owner to release the device`),
+      { exit: EXIT.busy, busy: true, holder: { ...lease, note: lease.note ?? '' }, reclaim: { refused: check.failed, passed: check.passed } });
+  return check.passed;
+}
+
+function recordReclaim(o, lease, reasons) {
+  const reclaimed = { from_owner: lease.owner, lease_acquired_at: lease.acquired_at ?? null, helper_pid: lease.helper_pid, reasons };
   // Record first: an unlogged takeover is not allowed.
   fs.appendFileSync(path.join(stateDir(), 'runs.jsonl'), JSON.stringify({
-    at: new Date().toISOString(), udid: o.udid, owner: o.owner, event: 'reclaim', command, ...reclaimed, previous_lease: lease,
+    at: new Date().toISOString(), udid: o.udid, owner: o.owner, event: 'reclaim', command: o._, ...reclaimed, previous_lease: lease,
   }) + '\n', { mode: 0o600 });
-  fs.rmSync(leaseFile(o.udid), { force: true });
   return reclaimed;
 }
 
@@ -331,19 +342,76 @@ async function cmdDoctor(o) {
   if (!report.ready) process.exitCode = EXIT.failed;
 }
 
+function newLease(o) {
+  return { owner: o.owner, udid: o.udid, acquired_at: new Date().toISOString(), started_helper: false, helper_pid: null };
+}
+
+// Readers see either complete version, including when a replacement write fails.
+function replaceLease(file, lease) {
+  const tmp = file + '.' + process.pid + '.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(lease, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } finally { fs.rmSync(tmp, { force: true }); }
+}
+
+function taskMatches(lease, o) {
+  return lease.owner === o.owner && lease.note === o.note && (lease.work ?? '') === o.work;
+}
+
+function cmdHold(o) {
+  const file = leaseFile(o.udid);
+  let lease = readJson(file);
+  if (!lease && fs.existsSync(file)) throw new Error('invalid lease file; not taking over');
+  const pid = Number(o['holder-pid'] ?? process.ppid);
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 2147483647 || (o['holder-pid'] && !/^\d+$/.test(o['holder-pid'])))
+    throw usage('--holder-pid must be a process ID greater than 1');
+  const reentered = !!lease && taskMatches(lease, o);
+  const conflict = lease && !reentered && (lease.owner !== o.owner || lease.note);
+  const reasons = conflict ? reclaimReasons(o, lease) : null;
+  const started = processStart(pid);
+  if (!started) throw new Error(`cannot establish start time of holder pid ${pid}; task lease unchanged`);
+  const reclaimed = reasons && recordReclaim(o, lease, reasons);
+  if (reclaimed && (lease.owner !== o.owner || !(lease.started_helper || lease.start_pending))) lease = null;
+  replaceLease(file, { ...(lease ?? newLease(o)), note: o.note, work: o.work, holder_pid: pid, holder_started: started });
+  out({ ok: true, udid: o.udid, owner: o.owner, note: o.note, work: o.work, reentered, ...(reclaimed && { reclaimed }) });
+}
+
+function cmdRelease(o) {
+  const file = leaseFile(o.udid);
+  const lease = readJson(file);
+  if (!lease && fs.existsSync(file)) throw new Error('invalid lease file; not releasing');
+  if (!lease || !taskMatches(lease, o)) {
+    out({ ok: true, released: false, reason: lease ? 'task_mismatch' : 'no_lease' });
+    return;
+  }
+  // Keep cleanup responsibility if a helper start is unresolved or its exit cannot be proven.
+  const helperStarted = lease.helper_started && lease.start_clock === START_CLOCK ? processStart(lease.helper_pid) : null;
+  if (lease.start_pending || (lease.started_helper && alive(lease.helper_pid) && (!helperStarted || helperStarted === lease.helper_started))) {
+    const { note, work, holder_pid, holder_started, ...view } = lease;
+    replaceLease(file, view);
+  } else fs.rmSync(file);
+  out({ ok: true, released: true });
+}
+
 async function cmdStart(o) {
   need(o, 'udid', 'owner');
-  if (!bootedDevices().some(d => d.udid === o.udid)) throw Object.assign(new Error(`simulator ${o.udid} is not booted`), { exit: EXIT.failed });
   const lf = leaseFile(o.udid);
   const busy = l => Object.assign(new Error(`device leased by "${l.owner}" since ${l.acquired_at}; ask that owner to stop, do not take over`), { exit: EXIT.busy, busy: true, holder: l });
   let lease = readJson(lf), created = false, reclaimed = null;
   if (!lease && fs.existsSync(lf)) throw new Error('lease file is unreadable or invalid; inspect it before proceeding');
-  if (lease && lease.owner !== o.owner) { reclaimed = reclaimAbandoned(o, lease, 'start'); lease = null; }
+  const reasons = lease && lease.owner !== o.owner ? reclaimReasons(o, lease) : null;
+  if (!bootedDevices().some(d => d.udid === o.udid)) throw Object.assign(new Error(`simulator ${o.udid} is not booted`), { exit: EXIT.failed });
+  if (reasons) { reclaimed = recordReclaim(o, lease, reasons); lease = null; }
   if (lease?.start_pending) throw new Error('previous helper start outcome is unknown; inspect state before starting again');
   if (!lease) {
     // Claim atomically before touching the device; a concurrent start loses here.
-    lease = { owner: o.owner, udid: o.udid, acquired_at: new Date().toISOString(), started_helper: false, helper_pid: null };
-    try { fs.writeFileSync(lf, JSON.stringify(lease, null, 2), { flag: 'wx', mode: 0o600 }); created = true; }
+    lease = newLease(o);
+    try {
+      if (reclaimed) replaceLease(lf, lease);
+      else fs.writeFileSync(lf, JSON.stringify(lease, null, 2), { flag: 'wx', mode: 0o600 });
+      created = true;
+    }
     catch (e) { if (e.code !== 'EEXIST') throw e; const other = readJson(lf); if (other?.owner !== o.owner) throw busy(other ?? { owner: 'unknown' }); lease = other; }
   }
   const t0 = performance.now();
@@ -364,7 +432,7 @@ async function cmdStart(o) {
       const source = findServeSim();
       helperCommand = source ? path.resolve(source.pre[0] ?? source.cmd) : null;
       attempted = true;
-      fs.writeFileSync(lf, JSON.stringify({ ...lease, start_pending: true, helper_command: helperCommand }), { mode: 0o600 });
+      replaceLease(lf, { ...lease, start_pending: true, helper_command: helperCommand });
       const r = serveSim(['--detach', '-q', o.udid], { source });
       if (r.status !== 0) throw Object.assign(new Error(`serve-sim start failed: ${(r.stderr || r.stdout).trim().slice(0, 400)}`), { exit: EXIT.failed });
       for (let i = 0; i < 50 && !(h = await helperFor(o.udid, helperCommand)); i++) await sleep(100);
@@ -375,8 +443,8 @@ async function cmdStart(o) {
     if (attempted) {
       const st = helperState(o.udid);
       const known = st?.device === o.udid && !['gone', 'other'].includes(processIdentity(st.pid, o.udid, helperCommand));
-      fs.writeFileSync(lf, JSON.stringify({ ...lease, start_pending: !known, started_helper: known, helper_pid: known ? st.pid : null,
-        helper_started: known ? processStart(st.pid) : null, start_clock: START_CLOCK, helper_command: helperCommand }), { mode: 0o600 });
+      replaceLease(lf, { ...lease, start_pending: !known, started_helper: known, helper_pid: known ? st.pid : null,
+        helper_started: known ? processStart(st.pid) : null, start_clock: START_CLOCK, helper_command: helperCommand });
     } else if (created) fs.rmSync(lf, { force: true });
     throw e;
   }
@@ -391,7 +459,7 @@ async function cmdStart(o) {
   if (lease.start_pending) throw new Error('previous start outcome remains unknown; inspect it before reusing this lease');
   const rec = { ...lease, start_pending: false, started_helper: owns, helper_pid: owns ? h.pid : null,
     helper_started: owns ? hStarted : null, start_clock: START_CLOCK, helper_command: owns ? helperCommand : null };
-  fs.writeFileSync(lf, JSON.stringify(rec, null, 2));
+  replaceLease(lf, rec);
   out({ status: 'ok', ...(reclaimed ? { reclaimed } : {}), reused_helper: !startedNow, started_helper: owns, helper_pid: h.pid, url: h.url, start_ms: Math.round(performance.now() - t0) });
 }
 
@@ -412,6 +480,11 @@ function readPlan(o) {
   try { plan = JSON.parse(o.plan === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(o.plan, 'utf8')); }
   catch (e) { throw usage(`cannot read plan: ${e.message}`); }
   if (!plan || typeof plan !== 'object' || Array.isArray(plan)) throw usage('plan must be an object');
+  if (Object.hasOwn(plan, 'udid')) {
+    plan.udid = normalizeUdid(plan.udid);
+    if (o.udid && plan.udid !== o.udid) throw usage('plan.udid differs from --udid');
+  }
+  if (o.udid) plan.udid = o.udid;
   return plan;
 }
 /** bad_plan -> usage error that keeps which step / field failed. */
@@ -423,10 +496,10 @@ function planError(e) {
 function cmdCheck(o) {
   need(o, 'plan');
   const plan = readPlan(o);
-  if (o.udid && plan.udid && String(plan.udid).toUpperCase() !== o.udid) throw usage('plan.udid differs from --udid');
   let steps;
-  try { steps = validatePlan({ ...plan, udid: o.udid ?? plan.udid ?? 'check' }); } catch (e) { throw planError(e); }
-  out({ status: 'ok', steps: steps.length, commit: steps.some(s => s.commit), strict_commit: plan.strict_commit === true });
+  try { steps = validatePlan({ ...plan, udid: plan.udid ?? 'check' }); } catch (e) { throw planError(e); }
+  out({ status: 'ok', steps: steps.length, commit: steps.some(s => s.commit), strict_commit: plan.strict_commit === true,
+    ...(plan.udid ? { udid: plan.udid } : { note: '没有校验设备号' }) });
 }
 
 /** Read and validate the plan before any lock is taken (stdin may block). */
@@ -435,8 +508,6 @@ function preparePlan(o) {
   if (typeof WebSocket !== 'function')
     throw Object.assign(new Error(`Node ${process.version} has no global WebSocket; Node 22 or newer is required`), { exit: EXIT.failed });
   const plan = readPlan(o);
-  if (plan.udid && String(plan.udid).toUpperCase() !== o.udid) throw usage('plan.udid differs from --udid');
-  plan.udid = o.udid;
   try { validatePlan(plan); } catch (e) { throw planError(e); }
   return plan;
 }
@@ -447,10 +518,9 @@ async function cmdRun(o, plan) {
   if (!lease) throw Object.assign(new Error(fs.existsSync(lf) ? 'lease file is unreadable or invalid; inspect it before proceeding' : 'no lease for this device; run start first'), { exit: EXIT.busy });
   let reclaimed = null;
   if (lease.owner !== o.owner) {
-    reclaimed = reclaimAbandoned(o, lease, 'run');
+    reclaimed = recordReclaim(o, lease, reclaimReasons(o, lease));
     // The new lease borrows whatever helper runs now; it never owns one.
-    fs.writeFileSync(lf, JSON.stringify({ owner: o.owner, udid: o.udid, acquired_at: new Date().toISOString(), started_helper: false, helper_pid: null,
-      start_pending: false, helper_started: null, start_clock: START_CLOCK, helper_command: null }, null, 2), { flag: 'wx', mode: 0o600 });
+    replaceLease(lf, { ...newLease(o), start_pending: false, helper_started: null, start_clock: START_CLOCK, helper_command: null });
   }
   if (o['pause-file']) process.env.SIMOPS_PAUSE_FILE = o['pause-file'];
   const h = await helperFor(o.udid);
@@ -499,9 +569,15 @@ async function cmdStop(o) {
     terminate: pid => process.kill(pid, 'SIGTERM'), sleep,
   });
   const res = { status: 'ok', helper };
-  fs.rmSync(lf, { force: true });
+  if (lease.note) {
+    replaceLease(lf, { ...lease, started_helper: false, helper_pid: null, helper_started: null,
+      start_clock: null, helper_command: null, start_pending: false });
+    res.lease = 'task retained';
+  } else {
+    fs.rmSync(lf, { force: true });
+    res.lease = 'released';
+  }
   // A user pause is deliberately left in place; only the user lifts it (resume).
-  res.lease = 'released';
   if (fs.existsSync(pauseFile(o.udid))) res.note = 'device is still paused by the user';
   out(res);
 }
@@ -514,16 +590,18 @@ function cmdUnlock(o) {
   out(unlockStale(stateDir(), o.udid, o.owner, { alive, startOf: processStart, clock: START_CLOCK }));
 }
 
-const table = { doctor: cmdDoctor, check: cmdCheck, start: cmdStart, ax: cmdAx, run: cmdRun, stop: cmdStop, unlock: cmdUnlock, pause: x => cmdPause(x, true), resume: x => cmdPause(x, false) };
+const table = { doctor: cmdDoctor, check: cmdCheck, start: cmdStart, hold: cmdHold, release: cmdRelease, ax: cmdAx, run: cmdRun, stop: cmdStop, unlock: cmdUnlock, pause: x => cmdPause(x, true), resume: x => cmdPause(x, false) };
 let untrap = null, releaseLock = null;
 try {
   if (o.err) throw o.err;
-  if (o.udid !== undefined && !/^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$/i.test(String(o.udid)))
-    throw usage('--udid must be a simulator UDID (8-4-4-4-12 hex)');
-  if (o.udid) o.udid = String(o.udid).toUpperCase();
+  if (o.udid !== undefined) o.udid = normalizeUdid(o.udid);
+  if (o._ === 'hold' || o._ === 'release') {
+    if (!o.note?.trim()) throw usage('--note must be non-empty');
+    o.work ??= '';
+  }
   const fn = table[o._];
   if (!fn) throw usage(`usage: simops.mjs <${Object.keys(table).join('|')}> [--udid U] [--owner NAME] [--plan FILE|-]`);
-  if (['start', 'run', 'stop'].includes(o._)) {
+  if (['start', 'run', 'stop', 'hold', 'release'].includes(o._)) {
     need(o, 'udid', 'owner');
     const plan = o._ === 'run' ? preparePlan(o) : null;
     untrap = trapSignals(() => {
