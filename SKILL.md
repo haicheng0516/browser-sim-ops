@@ -5,156 +5,137 @@ description: 浏览器与 iOS 模拟器的通用操作方法：工具选择、�
 
 # 浏览器与模拟器操作
 
-目标：少截图、少往返，但不少验证。本技能只管“怎么操作”；“能不能做、做哪些、算不算通过”仍以当前用户授权、项目规则和客户端权限为准。本技能不改变这些边界。
+只管“怎么操作”；能不能做、算不算通过，以用户授权、项目规则和客户端权限为准。
 
-## 何时用 / 不用
+## 红线
 
-用：要在浏览器或 iOS 模拟器里点击、填写、选择、导航、等待结果、核验界面，并希望减少逐步截图。
+- 不扩大授权：提交、发送、删除等有外部影响的操作须有真实用户授权。
+- 不用后台接口、改 App 代码、伪造状态或独立浏览器开 H5 代替 App 内界面验证。
+- 先查占用、登记，用完释放；不碰别人登记的设备和页面。
+- 提交结果未知只核验，绝不重发；输入已发出后出错不自动重试。
+- 覆盖不到的（真机硬件等）列为未验证；工具缺失报告缺口，不反复下载重装，不绕过客户端工具入口。
 
-不用：
-- 决定用户授权或任务完成标准——仍由用户和当前任务要求决定。
-- 提交、发送、删除等有外部影响的操作，除非当前任务已有真实用户授权；本技能不扩大任何授权。
-- 用后台接口、改 App 代码、伪造状态来代替需要验证的界面流程。
-- 真机硬件等模拟器覆盖不到的能力——如实列为未验证。
+## 1. 检测与选工具
 
-## 1. 先检测，再选工具
-
-先检查当前会话实际提供的工具和对应使用说明，不假设工具名或插件已安装。只操作浏览器时无需运行模拟器检查。模拟器依赖检查一次，结果在本会话复用，变化时再测：
-
-```bash
-node "<本技能目录>/scripts/simops.mjs" doctor --udid <UDID>
-```
-
-输出 Node 版本、Xcode、已启动的模拟器、serve-sim 是否可用，以及该 UDID 分层的事实：`helper`（absent/healthy/unhealthy）、`ax`（readable/no_valid_screen/unreadable，读一次界面）、`lease`、`paused`。`client_view` 固定为 `unknown`：helper 健康和 AX 可读都不能证明用户客户端真的显示了画面，用户要看画面时才用该客户端自带的截图/面板核验，平时保持 unknown，不影响操作。工具缺失就报告缺口，不反复下载、升级或重装。
-
-| 场景 | 首选 | 补充 |
-|---|---|---|
-| 网页 | 当前平台的浏览器工具，按 DOM/无障碍元素（ref、选择器）操作 | 布局、视觉、无法定位的控件才截图或用坐标 |
-| iOS 模拟器（App 原生控件） | `simops`：一次 run 内复用一条连接，按无障碍 id/label 定位，原生 HID 输入 | 平台自带模拟器工具截图/输入（能指定 UDID、不弹窗口的） |
-| 未知界面、桌面窗口 | 先读结构；读不到再截图 | Computer Use（模拟器除外，它要可见窗口） |
-
-Claude Code 和 Codex 都可读取本技能并通过其授权的 Shell 调用脚本。浏览器连接、模拟器面板和工具名取决于客户端、插件及版本，不是本技能附带的能力。没有相应工具时说明缺口，按用户要求配置后再操作；不能通过本脚本绕过客户端规定的工具入口。
-
-若当前环境已有 Codex 模拟器镜像或其他 serve-sim，先确认它的所有者授权共享；不要另起同设备镜像。该共存路径尚未在真实 Codex 预览服务器上验收。其他版本协议未保证兼容，依赖检查成功也不证明点击可用。
-
-## 2. 浏览器流程
-
-1. 复用已有登录状态、标签页和仍有效的页面；确实没有可用页才新开一个。不关闭别人的页面。
-2. 进入页面后读一次可交互元素（DOM 或无障碍树，按当前工具文档）。
-3. 同一页上已知、互不影响的填写/选择可以合并成一次调用（只用当前工具明确支持的批量/顺序接口，不并发导航）。
-4. 下面这些动作之后**必须重新观察实际结果**，再决定下一步：导航、“下一步”、提交、权限弹窗、出现报错。
-5. 页面变化后元素引用会失效，重新读取，不沿用旧 ref 或旧坐标。
-6. 下拉框、勾选框优先用 DOM 方式设置（如工具支持的 select、check、fill），不要反复猜坐标。
-7. 截图只在关心视觉、AX 为空或找不到控件时用；一张图查看和保存都复用它。
-
-## 3. 模拟器流程
-
-### 3.1 先分清三类界面
-
-- **镜像网页的控件**：serve-sim 预览页本身（工具栏、Home 按钮）。它的 DOM **不是** App 的 DOM，不能用浏览器 DOM 工具去点 App 里的按钮。
-- **App 原生控件**：用 `simops` 按无障碍 id/label 定位。
-- **App 内 WebView / 远程 H5**：网页元素出现在无障碍树里时可按 label 定位；没有就截图+坐标。不得用独立浏览器打开 H5 地址来代替 App 内验证，也不得为方便自动化修改 App 代码。
-
-### 3.2 占用 → 执行 → 释放
-
-始终使用同一个明确的 UDID 和实际要测的安装包。`owner` 用能区分任务的名字（如任务编号或会话名）。
+先查会话实际有哪些工具。模拟器依赖每会话查一次：
 
 ```bash
 S="<本技能目录>/scripts/simops.mjs"
-node "$S" start --udid <UDID> --owner <任务名>     # 复用该 UDID 已有的 serve-sim；没有才启动一个，并登记占用
-node "$S" hold --udid <UDID> --owner <任务名> --note <任务说明> [--work <作业号>] [--holder-pid <PID>]
-node "$S" release --udid <UDID> --owner <任务名> --note <任务说明> [--work <作业号>]
-node "$S" ax    --udid <UDID>                      # 读一次界面：一行一个元素 类型|label|id=..|x,y,w,h
-node "$S" check --plan plan.json                   # 离线检查计划格式，不碰设备、不加锁；通过退出 0，不通过退出 2 并给出步号、字段
-node "$S" run   --udid <UDID> --owner <任务名> --plan plan.json [--screenshot out.png]
-node "$S" stop  --udid <UDID> --owner <任务名>     # 释放；只关闭自己启动的 helper，并核实进程已退出
-node "$S" unlock --udid <UDID> --owner <任务名>    # 仅当命令被强杀留下锁、且持锁进程实例（PID+启动时间）已不存在时，移除该锁
+node "$S" doctor --udid <UDID>
 ```
 
-- 只装包或跑 XCTest 时用 `hold` 登记，关机也可用。默认以调用方父进程为占用方；经短命包装进程调用时，传实际任务的 `--holder-pid`。同 owner、note、work 可重入，work 默认空串。用相同三项 `release`，无登记或不匹配时退出 0 并返回 `released:false` 和原因。
-- 同 owner 的画面和任务可并存。`start/stop` 管 helper，`stop` 保留任务登记；`release` 归还任务，保留仍活着的自有 helper 登记。
-- 登记冲突或设备命令锁被占时退出 4，stdout JSON 带 `state:"SIM_BUSY"`，stderr 一行 `SIM_BUSY <UDID>`。登记冲突另带 `holder.owner`、`holder.note`。调用方等待设备空出后重试。
-- `hold/start/run` 收回前先在 `runs.jsonl` 写 `event:"reclaim"` 和原登记。任务进程已退出或 PID 启动时间已变即可收回；存活或无法确认时保留。无 holder_pid 的旧登记仍须同时满足：已确认原 helper 退出、原 owner 无命令锁、最近无活动、登记已过空闲窗口（默认 30 分钟，由 `SIMOPS_RECLAIM_IDLE_MIN` 设置）。成功报告 `reclaimed`，拒绝原因见 `reclaim.refused`。
-- `stop` 只停止本 owner 启动的 helper：发信号前核对可执行位置或 Node、Python、sh/bash/zsh 紧随其后的脚本位置中的完整 `serve-sim` / `serve-sim.js` 路径，或该位置中的 lease 自定义包装路径及完整 UDID 参数（不把后续数据参数当作程序；解释器选项、路径引号等不明确格式拒绝）；登记过启动时间则必须可比且相同，随后核实进程退出。启动路径保存在原 lease，后续不依赖 `SIMOPS_SERVE_SIM` 仍然存在。PID 不存在或可比启动时间不同才视为原 helper 已退出；存活进程身份无法确认、时间不可读或不可比时保留 lease 并报错，旧 lease 同样保守处理。借用的 helper 不关闭；再次 `start` 也不得丢掉自己登记的存活 helper 的清理责任。
-- 命令锁只协调本脚本且同状态目录的进程，不限制外部工具；使用其他工具前也须确认设备占用与交接。命令被强杀（SIGKILL、崩溃）可能留下锁：由同一 owner 运行 `unlock`，它按进程实例判断（PID 加进程启动时间）：只有持锁进程已退出、或该 PID 已被系统分给启动时间不同的新进程时才移除；无法比较时拒绝；不看命令行名称，也不按锁存在时长接管；移除后先核清上一次 `run` 最后一个动作的结果，再继续。获取、恢复和释放共用短时同步门闩，释放还核对本次 token。若遗留 `.transition`，不自动恢复；须确认该设备所有命令已停止，再人工移除门闩。升级前结束旧版本命令，不混用版本。
-- 临时计划创建时立即设置成功、失败、中断都执行的清理；保留持久证据。收尾执行对应的 `stop` 或 `release` 并检查结果，失败时不能删除 lease 伪装释放。
-- `start/run/stop` 持锁期间收到 SIGINT/SIGTERM 不会被直接杀掉：`run` 在下一个检查点按暂停处理，其余命令完成当前有上限的操作，然后输出结果、关闭 WebSocket、移除信号监听并释放锁。计划在加锁前读取，读计划时被中断不会留下锁。**第二次**中断立即退出：只移除本进程持有的锁，`run` 以退出码 3（结果未知）结束，lease 和启动中的状态原样保留待核验。`ax` 只作限时 HTTP 读取，不建立 WebSocket。
-- `stop` 不关闭模拟器设备、Simulator 客户端或浏览器页。本脚本不创建模拟器或浏览器页；参考版 serve-sim 启动 helper 时可能唤起 Simulator 客户端。客户端页面由实际浏览器/镜像工具管理，不能把停止 helper 当成全部内存已释放。
-- 多会话并发资源上限由调用方统一控制；本技能只协调同一状态目录内的同一 UDID，不限制其他工具或其他状态目录。
-- 不关闭、不重启其他任务的模拟器、App 或服务。
+顶层：`node`、`xcode`、`booted`、`serve_sim`、`ready`；`device` 下（带 `--udid` 才有）：`helper`（absent/healthy/unhealthy）、`ax`（readable/no_valid_screen/unreadable）、`lease`、`paused`。`client_view` 固定 `unknown`。
 
-### 3.3 写执行计划
+| 场景 | 首选 | 补充 |
+|---|---|---|
+| 网页 | 浏览器工具，按 DOM/无障碍元素（ref、选择器）操作 | 视觉或定位不到才截图/坐标 |
+| iOS 模拟器原生控件 | `simops`，按无障碍 id/label 定位 | 能指定 UDID、不弹窗口的平台模拟器工具 |
+| 未知界面、桌面 | 先读结构，读不到再截图 | Computer Use（模拟器除外） |
 
-计划是 1–20 步的 JSON，只放**已经观察确认过**的步骤；写完（含重装、改计划后）先 `check` 再 `run`，超过 20 步拆成两组、提交单独一组：
+已有别的 serve-sim 镜像：先确认所有者同意共享，不另起同设备镜像。
+
+## 2. 浏览器
+
+1. 复用已有登录态和标签页，没有才新开。
+2. 进页后读一次可交互元素。
+3. 同页已知、互不影响的填写/选择可合并为一次调用。
+4. 导航、“下一步”、提交、权限弹窗、报错之后必须重新观察。
+5. 页面变化后重读，不沿用旧 ref/坐标。
+6. 下拉、勾选用 DOM 方式设置，不猜坐标。
+7. 只在看视觉或找不到控件时截图。
+
+## 3. 模拟器
+
+### 3.1 三类界面
+
+- serve-sim 预览页的 DOM 不是 App DOM，不能用它点 App。
+- App 原生控件和 WebView：`simops` 按 id/label；WebView 不在无障碍树里才截图+坐标。
+
+### 3.2 占用 → 执行 → 释放
+
+用明确 UDID 和实际要测的包；`owner` 用能区分任务的名字。
+
+```bash
+node "$S" start   --udid <UDID> --owner <任务名>        # 复用或启动 serve-sim，并登记占用
+node "$S" hold    --udid <UDID> --owner <任务名> --note <说明> [--work <作业号>] [--holder-pid <PID>]
+node "$S" release --udid <UDID> --owner <任务名> --note <说明> [--work <作业号>]
+node "$S" ax      --udid <UDID> [--limit N]             # 读一次界面：类型|label|id=..|x,y,w,h
+node "$S" check   --plan plan.json                      # 离线校验计划，不碰设备
+node "$S" run     --udid <UDID> --owner <任务名> --plan plan.json|- [--screenshot out.png] [--pause-file F]
+node "$S" stop    --udid <UDID> --owner <任务名>        # 只关自己启动的 helper，保留任务登记
+node "$S" unlock  --udid <UDID> --owner <任务名>        # 命令被强杀留下锁、持锁进程已不在时才移除
+node "$S" pause|resume --udid <UDID>
+```
+
+- 只装包或跑 XCTest 用 `hold` 登记（关机也可）；经短命包装进程调用时传实际任务的 `--holder-pid`。同 owner+note+work 可重入；`release` 用相同三项，不匹配时退出 0、`released:false`。
+- `start/stop` 管画面 helper，`hold/release` 管任务登记，可并存。
+- 被占用：退出 4，JSON `state:"SIM_BUSY"`（登记冲突带 `holder.owner`、`holder.note`），stderr `SIM_BUSY <UDID>`。等空出后重试，不问人，不抢占。
+- 无主的旧登记由 `hold/start/run` 自动收回（记入 `runs.jsonl`）；空闲窗口 `SIMOPS_RECLAIM_IDLE_MIN`，默认 30 分钟。
+- `unlock` 后先核清上次 `run` 最后一个动作的结果再继续。遗留 `.transition` 不自动恢复，确认该设备所有命令已停后人工移除。
+- 收尾必须执行 `stop` 或 `release` 并检查结果；失败不能删 lease 伪装释放。临时计划要有成功/失败/中断都执行的清理。
+- `stop` 不关模拟器和浏览器页。外部工具不受本脚本锁约束，换工具前也要确认占用。
+- 模拟器只在后台用：未启动就 `xcrun simctl boot <UDID>`，不 `open -a Simulator`、不抢焦点；截图用 simops 或 `xcrun simctl io <UDID> screenshot`。用户要看画面才开窗口。不新建设备。IDB 不是依赖（Xcode 27 上不可用）。
+
+### 3.3 执行计划
+
+1–20 步 JSON，只放已观察确认的步骤；写完或改动后先 `check` 再 `run`。超 20 步拆组，提交单独一组。
 
 ```json
 {
   "bundle": "com.example.app",
   "strict_commit": true,
   "steps": [
-    {"label": "打开设置页", "tap": {"id": "settings_button"}, "expect": {"id": "settings_title"}},
     {"label": "聚焦名称", "tap": {"type": "TextField", "label": "名称"}, "expect": {"label": "完成"}},
     {"label": "输入", "type": "example"},
-    {"wait": {"type": "TextField", "value": "example"}, "timeout_ms": 3000},
+    {"wait": {"type": "TextField", "value": "example"}},
     {"label": "提交", "tap": {"label": "提交"}, "commit": true, "timeout_ms": 8000, "stable_ms": 500,
      "expect": [{"label": "提交成功"}, {"labelContains": "加载", "gone": true}]}
   ]
 }
 ```
 
-- 动作：`tap`、`type`（仅美式键盘 ASCII）、`key`（enter/backspace/tab/escape/space）、`button`（当前仅 home）、`swipe`（`{"from":[x,y],"to":[x,y]}`，单位为点）、`wait`、`assert`。
-- 定位：`id`（最稳，优先）、`label`、`labelContains`、`value`，可加 `type`、`nth`。找不到、找到多个、被禁用、不在屏幕内都会直接报错，不猜。坐标 `{"x":..,"y":..}` 只在没有可用元素时用。
-- `tap`/`button`/`swipe`/`key` 必须写 `expect`：动作后要等到的明确状态（元素出现、`"gone": true` 消失，或 `{"foreground": bundleId}`）。不用固定 sleep。优先等页面上看得见的文字或控件，不要只等页面根 id（如 `order.detail.page`）：根 id 不一定进无障碍树，页面到了也会超时。
-- `expect`/`wait`/`assert` 可以是一个条件，也可以是 1–8 个条件的数组（全部同时成立才算满足，例如“结果出现”且“加载遮罩消失”）。每个条件必须含 `id`、`label`、`labelContains`、`value`、`foreground` 之一，只允许这些键加 `type`/`nth`/`gone`；写错键名会直接拒绝整个计划。`foreground` 在单个条件对象里必须单独出现，需要和元素一起判断时放进数组。`nth` 为从 0 开始的匹配序号，`gone` 检查该序号是否不存在。
-- `stable_ms`（可选，0–10000，不超过 `timeout_ms`）：条件要在连续的有效读取中保持至少这么久才算满足；中途不成立就重新计时。用于转场时新旧页面同时出现、结果一闪而过、截图仍在 Loading 的场景。只看你写的条件，时钟、进度等无关元素变化不影响它；不写就是旧行为（第一次满足即返回）。哪些遮罩/HUD 必须消失由你写进条件，工具不猜。
-- `ax_ready_ms`（计划级，默认 5000）：App 已到前台但无障碍树还没有有效屏幕尺寸（冷启动常见）时，只读等待的上限。期间响应暂停；只有拿到有效快照才定位、点击；无效快照永远不能证明 `gone` 成立。到时间仍无效则报 `bad_snapshot` 失败。不会重启 App、模拟器、SpringBoard 或 helper。
-- `timeout_ms` 默认 5000，范围 0–60000；`settle_ms` 和 `bundle_timeout_ms` 同样有上限。超时包含条件轮询，但单次底层读可能再占用其请求超时（最多 10 秒），不是精确总时长上限。
-- `type` 后加一个 `wait` 核对输入框的 value。
-- `commit: true` 标记提交、保存、发送类动作（包括用回车提交）：只能是计划里最后一个动作，必须有 `expect`。动作发出后，无论是没等到结果、结果不稳定、快照无效、暂停还是连接/读取出错，都报 `unknown`。
-- 提交的验证强度看 `expect`：含一个要出现的元素是 `presence`；只有 `gone` 是 `absence_only`；只有 `foreground` 是 `foreground_only`。后两者在默认模式下照常执行（兼容旧计划），但结果里会有 `commit.verification` 和 `warnings`，说明**没有观察到业务结果**；App 还在前台不等于提交成功、也不等于页面已转场。计划设 `"strict_commit": true` 时，非 `presence` 的提交在执行前就被拒绝（退出码 2）。新计划建议都开严格模式。
-- `bundle` 只在计划开始等待并检查目标 App 前台（默认 3 秒），不符就一步也不执行；它不锁定前台应用，执行期间不得从其他入口切换设备或并发输入。
-- 点击前会连续读到目标位置不变才点（实测页面刚加载或转场时点击会落到别的控件上）。
+- 动作：`tap`、`type`（仅美式键盘 ASCII）、`key`（enter/backspace/tab/escape/space）、`button`（仅 home）、`swipe`（`{"from":[x,y],"to":[x,y]}`，点）、`wait`、`assert`。
+- 定位：`id`（优先）、`label`、`labelContains`、`value`，可加 `type`、`nth`（从 0）。找不到/多个/禁用/屏外直接报错。坐标 `{"x":..,"y":..}` 只在无元素可用时用。
+- `tap`/`button`/`swipe`/`key` 必须有 `expect`（元素出现、`"gone": true`、或 `{"foreground": bundleId}`），不用 sleep。优先等可见文字/控件，不只等页面根 id。
+- `expect`/`wait`/`assert` 可为单条件或 1–8 个条件数组（全部成立）。每条件须含 `id`/`label`/`labelContains`/`value`/`foreground` 之一，只许再加 `type`/`nth`/`gone`；键名写错整个计划被拒。`foreground` 须单独成条件。
+- `stable_ms`（0–10000，≤`timeout_ms`）：条件连续成立这么久才算满足。
+- `ax_ready_ms`（计划级，默认 5000）：冷启动等无障碍树有效的上限，到时仍无效报 `bad_snapshot`。
+- `timeout_ms` 默认 5000，范围 0–60000；`settle_ms`、`bundle_timeout_ms` 也有上限。
+- `commit: true`：提交/保存/发送类（含回车提交），只能是最后一个动作，必须有 `expect`；发出后任何没看到结果的情况都报 `unknown`。
+- 提交验证强度：含要出现的元素 = `presence`；只有 `gone` = `absence_only`；只有 `foreground` = `foreground_only`。后两种带 `commit.verification` 和 `warnings`（没观察到业务结果）。`"strict_commit": true` 时非 `presence` 提交执行前就拒绝（退出 2），新计划都开。
+- `bundle`：开始时检查目标 App 在前台（默认 3 秒），不符不执行；执行中不得从别处切前台或并发输入。
 
 ### 3.4 读结果
 
-`run` 输出 JSON：`status`、每步耗时和 `observed`（验证强度、实际稳定时长）、读界面次数（`ax_invalid_reads` 为无效快照次数）、提交步骤的 `commit`、`warnings`、最终界面摘要。`actions_attempted` 是开始发送的输入步骤数，`actions` 是整串输入都已交给本地连接的步骤数；两者都**不**证明设备已处理输入，差值就是只发出一部分（如输入中被暂停、连接中断）的步骤，结果要看各步 `expect` 和最终摘要。`--screenshot` 在计划写明的终态观察完成后才截图；需要等转场或遮罩消失时，把条件和 `stable_ms` 写进最后一步，而不是加固定 sleep。
+`run` 输出 JSON：`status`、`steps`（对象数组，`i` 从 0，同 `error.step`；含耗时和 `observed`）、`ax_invalid_reads`、`commit`、`warnings`、`final`。`actions_attempted` − `actions` = 只发出一部分的步骤；都不证明设备已处理。`--screenshot` 在终态观察完成后截。
 
-最终摘要 `final`：`matched` 是命中最后一个已满足条件的元素（保留 `nth` 序号，最多 `summary_limit` 条；`matched_count` / `matched_omitted` 报告匹配总数和未展示数）；`elements` 按“命中元素 → 弹窗/HUD/加载类 → 可交互元素 → 其他”排序，只含屏幕内元素；屏幕外元素放在 `offscreen`（数量和前 10 条）；`truncated`/`omitted` 如实标出省略了多少，需要查看更多时用 `ax --limit 200`，该命令的屏幕内、屏幕外两组各最多返回指定条数；仍有省略时再按需增大 N（`ax --limit N`）。AX 里存在不代表画面上可见、未被遮挡或可点击。
-
-字段类型（取值前按此读，别当对象取 `.label`）：`final.elements`、`final.matched`、`final.offscreen.elements`、`warnings` 都是**字符串数组**，每项是一行 `类型|label|id=..|value=..|x,y,w,h`，要按 `|` 拆；`final.offscreen` 是对象 `{count, elements}`；`steps` 是对象数组（`i` 从 0 起，与 `error.step` 同一编号）；`error`、`commit` 是对象，只有 `error.candidates` 是元素对象数组（`type`、`label`、`id`、`frame`）。`final` 读取失败时只有 `final.error`。`ax` 输出与 `final` 同结构。`doctor` 的 `helper`、`ax`、`lease`、`paused` 在 `device` 下（只在带 `--udid` 时有），顶层只有 `node`、`xcode`、`booted`、`serve_sim`、`ready` 等。`check` 的 `steps` 是步数。
+`final`：`matched`（含 `matched_count`/`matched_omitted`）、`elements`（屏内，命中/弹窗/可交互优先）、`offscreen` `{count, elements}`、`truncated`/`omitted`；看更多用 `ax --limit N`。`final.elements`、`final.matched`、`final.offscreen.elements`、`warnings` 都是字符串数组，每项 `类型|label|id=..|value=..|x,y,w,h`，按 `|` 拆；只有 `error.candidates` 是对象数组。读取失败时只有 `final.error`，`ax` 同结构。`check` 的 `steps` 是步数。
 
 | status | 退出码 | 怎么办 |
 |---|---|---|
-| `ok` | 0 | 按最终摘要核对业务结果 |
-| `failed` | 1 | 后续步骤都没执行。看 `error.step` 和最终摘要，重新观察后再计划，**不要原样重跑** |
-| `unknown` | 3 | 提交已发出但没看到结果：只读回原动作的结果（刷新列表、查记录），**绝不重发** |
-| `error` | 2 | 参数或计划写错，一步都没执行 |
-| `error` | 4 | 设备被占用或有命令锁（带 `state: SIM_BUSY`）：停下等空出后重试，不问人；不带这个状态的按错误信息处理 |
-| `paused` | 5 | 用户暂停或第一次中断；检查 `stopped_before` / `error.step`；定位、等待、长输入、滑动中都会停下；`error.action_sent: true` 表示该步输入已发出、无法撤回；`error.partial: true` 表示只发出了一部分（例如文本只输入了前半段），这时**不能**从 `stopped_before` 直接续跑，要先观察界面、再决定如何补齐或撤回 |
+| `ok` | 0 | 按 `final` 核对业务结果 |
+| `failed` | 1 | 后续未执行；看 `error.step`，重新观察再计划，不原样重跑 |
+| `error` | 2 | 参数或计划错，一步未执行 |
+| `unknown` | 3 | 提交已发出没看到结果：只读核验（刷新、查记录），绝不重发 |
+| `error` | 4 | `SIM_BUSY`：等空出后重试；无此状态按错误信息处理 |
+| `paused` | 5 | 用户暂停或第一次中断。看 `stopped_before`/`error.step`；`error.action_sent: true` 已发出不可撤回；`error.partial: true` 只发出一部分，先观察再决定补齐或撤回，不能直接续跑 |
 
-## 4. 合并与停止的边界
+## 4. 合并与停止
 
-- 可以合并：同一页上已确认的填写、选择；已走通过、每步都有 `expect` 的固定导航。
-- 不能合并：第一次见到的页面、未知选项、权限弹窗、登录/验证码、跨越提交的多步业务流程。提交单独一段，提交后先核实。
-- **定位失败且输入未发出**（找不到、匹配到多个元素、不可见/被遮挡；工具在发送前就拒绝，如 Playwright `strict mode violation`、simops 定位报错且 `action_sent` 不为 true）：不是停点，也不算重试已执行的动作。先只读当前页面（快照/无障碍树），把定位收窄到已核实的唯一元素（限定已观察到的父容器、唯一 ref/id/属性，或核对过位置的 `nth`），重新定位一次再执行；收窄后仍不唯一、元素不存在或页面与预期不符，才停下。
-- **模拟器只在后台用**：没启动就 `xcrun simctl boot <UDID>`，不开 Simulator.app 窗口、不 `open -a Simulator`、不切前台、不抢焦点；没有窗口不影响操作，simops 和 `xcrun simctl io <UDID> screenshot` 都不需要窗口。只有用户要看画面或指明用窗口时才开。需要可见窗口的工具（如 Computer Use 报 `noWindowsAvailable`）不是停点也不去开窗口：输入未发出就改用 simops 等能指定 UDID 的后台工具重新读取、定位，再执行一次；没有后台工具就说明缺口。不新建其他设备。IDB 不是本技能依赖：Xcode 27 上 idb_companion 1.1.8 加载 SimulatorKit 时崩溃，不能输入，不作为备用输入通道。
-- 输入已发出后的错误、超时、结果不明，页面与预期不符，以及用户暂停：停下，不继续依赖它的动作，不自动重试。
-- 暂停：`node "$S" pause --udid <UDID>`（或在 `--pause-file` 指定的文件存在时）会在下一步开始前停止；每次发送输入前、定位和等待期间、长文本每 16 个字符、滑动的每个移动点都会检查；滑动中途停下会先抬起手指，文本只按整个按键停下。已经发出的部分无法撤回，要如实说明。暂停是用户的决定：只有用户明确要求继续时才执行 `resume`；`stop`/`start` 不会清除暂停。
-- 在途中被中断（Ctrl-C / 平台停止）第一次按暂停处理，在上述检查点停下；第二次立即退出，按结果未知处理。SIGKILL 和崩溃无法清理，可能留下锁（用 `unlock` 按上文规则恢复）。
+- 可合并：同页已确认的填写/选择；走通过、每步有 `expect` 的固定导航。不合并：首次见到的页面、未知选项、权限弹窗、登录/验证码、跨提交的流程；提交单独一段，提交后先核实。
+- 定位失败且输入未发出（`action_sent` 不为 true）：不是停点。重读界面，收窄到已核实的唯一元素再试一次；仍不行才停。
+- 需要可见窗口的工具报 `noWindowsAvailable`：不开窗口，改用能指定 UDID 的后台工具；没有就报缺口。
+- 输入已发出后出错/超时/结果不明、页面不符、用户暂停：停下，不自动重试（`type` 后用 `wait` 核对 value）。
+- 暂停：`pause` 或 `--pause-file` 文件存在时，在下一检查点停（输入前、定位/等待中、长文本每 16 字符、滑动每个点）。只有用户明确要求才 `resume`；`stop`/`start` 不清除暂停。
+- Ctrl-C 第一次按暂停，第二次立即退出（`run` 退出 3，按结果未知处理）。SIGKILL/崩溃留锁用 `unlock`。
 
-## 5. 环境问题与停止条件
+## 5. 环境与停止条件
 
-- serve-sim 0.1.48 是本适配的参考版本。`doctor` 只检查依赖/健康，不验收内部输入协议；首次在非业务测试页核验观察、输入、终态和释放。
-- 输入没有生效时先核实环境与前台，不能把事件发送成功当输入成功。
-- IDB、AXe 或其他工具并非本技能依赖，兼容性由实际版本和运行验证决定。不得因为首调用超时就重发可能已执行的输入；只读操作也需先诊断再决定是否重试。
-- 启动结果未知、helper 不健康、身份变化、锁冲突：保留记录并停止，核实原进程和原动作，禁止循环重启或抢占。
+- 参考 serve-sim 0.1.48（可设 `SIMOPS_SERVE_SIM`，脚本不下载）。`doctor` 只查依赖，首次先在非业务页核验输入和释放。
+- 事件发出不等于输入生效；首调用超时不重发可能已执行的输入。
+- 启动结果未知、helper 不健康、身份变化、锁冲突：保留记录并停，不循环重启或抢占。
 
-## 6. 记录
+## 6. 记录与安装
 
-`run` 在本机状态目录追加一行 `runs.jsonl`（时间、UDID、owner、状态、每步类型和耗时、错误码）；自动收回无主占用时也记一行；不记输入的文字、截图或界面内容。状态目录：`$SIMOPS_STATE_DIR`，默认 `$XDG_STATE_HOME/browser-sim-ops` 或 `~/.local/state/browser-sim-ops`，不在仓库里。输出的最终摘要可能含敏感页面文字；不要把命令输出、计划、截图或本机状态公开。
-
-## 7. 安装、调用、卸载、回退
-
-详见 [README.md](README.md)：`./install.sh` 为 Claude Code 和 Codex 创建本地技能链接；新开会话确认发现。Claude Code 用 `/browser-sim-ops`，Codex 用 `$browser-sim-ops`。Skill 本身不自动执行脚本，也不附带浏览器连接。
-
-`./uninstall.sh` 只移除指向此仓库的链接；先停止自己持有的资源再卸载。无法使用时回到当前环境允许的原入口，不更改业务和客户端授权。
+- 日志 `runs.jsonl` 在 `$SIMOPS_STATE_DIR`（默认 `$XDG_STATE_HOME/browser-sim-ops` 或 `~/.local/state/browser-sim-ops`），不记输入和界面内容。输出可能含敏感文字，不公开。
+- 安装/卸载见 [README.md](README.md)：`./install.sh` / `./uninstall.sh`（先释放自己的资源）。Claude Code 用 `/browser-sim-ops`，Codex 用 `$browser-sim-ops`。
