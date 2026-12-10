@@ -120,6 +120,15 @@ node "$S" pause|resume --udid <UDID>
 | `error` | 4 | `SIM_BUSY`：等空出后重试；无此状态按错误信息处理 |
 | `paused` | 5 | 用户暂停或第一次中断。看 `stopped_before`/`error.step`；`error.action_sent: true` 已发出不可撤回；`error.partial: true` 只发出一部分，先观察再决定补齐或撤回，不能直接续跑 |
 
+### 3.5 界面读不到
+
+表现：报 `bad_snapshot`（no valid screen frame）、`ax` 超时，或 `doctor` 的 `ax` 是 `no_valid_screen`/`unreadable`。
+
+- 不绕过 simops 直接 `curl` 助手：simops 每次最多等 10 秒，`curl` 默认一直等（曾卡 13 分钟）。查原因非要用，必须带 `-m 10`。
+- 先确认 App 在前台，等几秒再 `ax` 一次。
+- 还读不到，且助手是自己启动的（`start` 输出 `started_helper: true`）：`stop` 再 `start`，只重启一次；别人启动的不动。
+- 仍读不到：`xcrun simctl io <UDID> screenshot` 看图，用能指定 UDID 的平台模拟器工具按坐标点，点完再截图核对；没有这种工具就报缺口。`run` 的坐标点按也要先读到界面，这时用不了。
+
 ## 4. 合并与停止
 
 - 可合并：同页已确认的填写/选择；走通过、每步有 `expect` 的固定导航。不合并：首次见到的页面、未知选项、权限弹窗、登录/验证码、跨提交的流程；提交单独一段，提交后先核实。

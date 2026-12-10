@@ -69,7 +69,7 @@ export function flattenAx(raw) {
   const roots = Array.isArray(raw) ? raw : [raw];
   const screen = roots[0]?.frame;
   if (!screen || !['x', 'y', 'width', 'height'].every(k => Number.isFinite(screen[k])) || screen.width <= 0 || screen.height <= 0)
-    throw new StepError('bad_snapshot', 'AX response has no valid screen frame; cannot verify presence or absence');
+    throw new StepError('bad_snapshot', 'AX response has no valid screen frame; cannot verify presence or absence (recovery: SKILL.md 3.5; do not curl the helper directly)');
   const out = [];
   const visit = (n, path) => {
     if (!n || typeof n !== 'object') return;
