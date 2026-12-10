@@ -76,9 +76,39 @@ function alive(pid) { if (!Number.isInteger(pid) || pid <= 1) return false; try 
 // processes in different environments compare the same instance equally.
 const PS_ENV = { ...process.env, LC_ALL: 'C', LANG: 'C', TZ: 'UTC0' };
 const START_CLOCK = 'ps-lstart/C/UTC0';
+// ps is setuid root, and macOS refuses to exec setuid programs inside a sandbox. Read the same two fields
+// through libproc/sysctl there, printed exactly as ps prints them, so a start time recorded inside a sandbox
+// equals one recorded outside. Only the argv part of procargs is output (the buffer also holds the environment).
+const PROC_PY = `
+import ctypes, struct, sys, time
+field, pid = sys.argv[1], int(sys.argv[2])
+if field == 'lstart':
+    buf = ctypes.create_string_buffer(136)
+    lib = ctypes.CDLL('/usr/lib/libproc.dylib')
+    if lib.proc_pidinfo(pid, 3, ctypes.c_uint64(0), buf, 136) != 136: sys.exit(1)
+    print(time.strftime('%a %b %e %H:%M:%S %Y', time.gmtime(struct.unpack_from('=Q', buf, 120)[0])))
+elif field == 'args':
+    size = ctypes.c_size_t(1 << 20)
+    buf = ctypes.create_string_buffer(size.value)
+    mib = (ctypes.c_int * 3)(1, 49, pid)
+    if ctypes.CDLL(None).sysctl(mib, 3, buf, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0: sys.exit(1)
+    raw = buf.raw[:size.value]
+    argc = struct.unpack_from('=i', raw)[0]
+    rest = raw[4:]
+    rest = rest[rest.index(b'\\0'):].lstrip(b'\\0')
+    argv = rest.split(b'\\0')[:argc]
+    if argc < 1 or len(argv) < argc: sys.exit(1)
+    sys.stdout.buffer.write(b' '.join(argv))
+else: sys.exit(1)
+`;
 function psField(pid, field) {
-  try { return String(execFileSync('ps', ['-p', String(pid), '-o', `${field}=`], { encoding: 'utf8', timeout: 2000, env: PS_ENV })).trim() || null; }
-  catch { return null; }
+  const run = (cmd, args, timeout) => String(execFileSync(cmd, args, { encoding: 'utf8', timeout, env: PS_ENV, stdio: ['ignore', 'pipe', 'ignore'] })).trim() || null;
+  try { return run('ps', ['-p', String(pid), '-o', `${field}=`], 2000); }
+  catch (e) {
+    // Only when ps itself could not be started; a ps that ran and found nothing is the answer.
+    if (e.code !== 'EPERM' || process.platform !== 'darwin') return null;
+    try { return run('/usr/bin/python3', ['-I', '-c', PROC_PY, field, String(pid)], 5000); } catch { return null; }
+  }
 }
 /** Only the executable or a supported interpreter's immediate script counts.
  * ps does not provide structured argv: flags/quoting in that position are not guessed. */
