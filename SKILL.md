@@ -71,6 +71,7 @@ node "$S" pause|resume --udid <UDID>
 - `start/stop` 管画面 helper，`hold/release` 管任务登记，可并存。
 - 被占用：退出 4，JSON `state:"SIM_BUSY"`（登记冲突带 `holder.owner`、`holder.note`），stderr `SIM_BUSY <UDID>`。等空出后重试，不问人，不抢占。
 - 无主的旧登记由 `hold/start/run` 自动收回（记入 `runs.jsonl`）；空闲窗口 `SIMOPS_RECLAIM_IDLE_MIN`，默认 30 分钟。
+- 启动没走完的登记（`start_pending`）：查实没有 helper 在跑（登记的 PID 和 serve-sim 状态文件里的 PID 都已退出或不是 serve-sim），该占用方的命令锁也没有活着的持有者，就按无主收回或由原占用方 `stop`/`start` 清掉，记入 `runs.jsonl`；查不实的照旧不收。
 - `unlock` 后先核清上次 `run` 最后一个动作的结果再继续。遗留 `.transition` 不自动恢复，确认该设备所有命令已停后人工移除。
 - 收尾必须执行 `stop` 或 `release` 并检查结果；失败不能删 lease 伪装释放。临时计划要有成功/失败/中断都执行的清理。
 - `stop` 不关模拟器和浏览器页。外部工具不受本脚本锁约束，换工具前也要确认占用。

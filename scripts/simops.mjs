@@ -26,7 +26,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { runPlan, validatePlan, flattenAx, summarize, StepError } from './lib/engine.mjs';
 
-import { withDeviceLock, stopOwnedHelper, unlockStale, reclaimCheck } from './lib/lifecycle.mjs';
+import { withDeviceLock, stopOwnedHelper, unlockStale, reclaimCheck, pendingHelperGone } from './lib/lifecycle.mjs';
 
 const EXIT = { ok: 0, failed: 1, usage: 2, unknown: 3, busy: 4, paused: 5 };
 
@@ -316,8 +316,10 @@ function idleWindowMs() {
   const raw = process.env.SIMOPS_RECLAIM_IDLE_MIN;
   return (raw === undefined || raw === '' ? DEFAULT_IDLE_MIN : Number(raw)) * 60000;
 }
+const pendingGoneFor = udid => lease => pendingHelperGone({ ...lease, udid },
+  { alive, identity: pid => processIdentity(pid, udid, lease.helper_command), readState: () => helperState(udid) });
 function reclaimReasons(o, lease) {
-  const check = reclaimCheck(lease, { base: stateDir(), udid: o.udid, alive, startOf: processStart, clock: START_CLOCK, idleMs: idleWindowMs() });
+  const check = reclaimCheck(lease, { base: stateDir(), udid: o.udid, alive, startOf: processStart, clock: START_CLOCK, idleMs: idleWindowMs(), pendingGone: pendingGoneFor(o.udid) });
   if (!check.ok)
     throw Object.assign(new Error(`device leased by "${lease.owner}" since ${lease.acquired_at}; not reclaimed because: ${check.failed.join('; ')}. Wait for the owner to release the device`),
       { exit: EXIT.busy, busy: true, holder: { ...lease, note: lease.note ?? '' }, reclaim: { refused: check.failed, passed: check.passed } });
@@ -433,7 +435,14 @@ async function cmdStart(o) {
   const reasons = lease && lease.owner !== o.owner ? reclaimReasons(o, lease) : null;
   if (!bootedDevices().some(d => d.udid === o.udid)) throw Object.assign(new Error(`simulator ${o.udid} is not booted`), { exit: EXIT.failed });
   if (reasons) { reclaimed = recordReclaim(o, lease, reasons); lease = null; }
-  if (lease?.start_pending) throw new Error('previous helper start outcome is unknown; inspect state before starting again');
+  if (lease?.start_pending) {
+    // Same owner: clear an unfinished start only when no helper can be running for it; record it first.
+    const g = pendingGoneFor(o.udid)(lease);
+    if (!g.ok) throw new Error(`previous helper start outcome is unknown (${g.why}); inspect state before starting again`);
+    fs.appendFileSync(path.join(stateDir(), 'runs.jsonl'), JSON.stringify({ at: new Date().toISOString(), udid: o.udid, owner: o.owner, event: 'clear_start_pending', command: 'start', reason: g.why, previous_lease: lease }) + '\n', { mode: 0o600 });
+    lease = { ...lease, start_pending: false, started_helper: false, helper_pid: null, helper_started: null, helper_command: null };
+    replaceLease(lf, lease);
+  }
   if (!lease) {
     // Claim atomically before touching the device; a concurrent start loses here.
     lease = newLease(o);
@@ -596,8 +605,9 @@ async function cmdStop(o) {
   if (lease.owner !== o.owner) throw Object.assign(new Error(`lease belongs to "${lease.owner}"; not releasing`), { exit: EXIT.busy });
   const helper = await stopOwnedHelper(lease, {
     alive, identity: pid => processIdentity(pid, o.udid, lease.helper_command), startOf: processStart, clock: START_CLOCK, readState: () => helperState(o.udid),
-    terminate: pid => process.kill(pid, 'SIGTERM'), sleep,
+    terminate: pid => process.kill(pid, 'SIGTERM'), sleep, pendingGone: pendingGoneFor(o.udid),
   });
+  if (lease.start_pending) fs.appendFileSync(path.join(stateDir(), 'runs.jsonl'), JSON.stringify({ at: new Date().toISOString(), udid: o.udid, owner: o.owner, event: 'clear_start_pending', command: 'stop', reason: helper, previous_lease: lease }) + '\n', { mode: 0o600 });
   const res = { status: 'ok', helper };
   if (lease.note) {
     replaceLease(lf, { ...lease, started_helper: false, helper_pid: null, helper_started: null,

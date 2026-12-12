@@ -132,3 +132,47 @@ test('check and run validate CLI and plan UDIDs with the same errors', () => iso
   assert.equal(JSON.parse(run('check', '--plan', file, '--udid', udid).stdout).udid, udid);
   assert.equal(fs.existsSync(path.join(dir, 'locks')), false);
 }));
+
+// ---- start_pending left by a session that died mid-start (12-12, 52ECB205) ----
+import { reclaimCheck, pendingHelperGone } from '../scripts/lib/lifecycle.mjs';
+const old = new Date(Date.now() - 3600e3).toISOString();
+const pending = (extra = {}) => ({ udid, owner: 'fy-old', acquired_at: old, started_helper: false, helper_pid: null, start_pending: true, ...extra });
+
+test('start_pending with no helper running is reclaimable; a live or unidentifiable helper is not', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'simops-pending-'));
+  try {
+    const opts = (alivePids, who, state = null) => ({ base, udid, alive: p => alivePids.includes(p), startOf: () => null, clock: 'x', idleMs: 60000,
+      pendingGone: l => pendingHelperGone(l, { alive: p => alivePids.includes(p), identity: () => who, readState: () => state }) });
+    assert.equal(reclaimCheck(pending(), opts([], 'gone')).ok, true);
+    assert.equal(reclaimCheck(pending({ helper_pid: 4242 }), opts([], 'gone')).ok, true);                // recorded pid exited
+    assert.equal(reclaimCheck(pending({ helper_pid: 4242 }), opts([4242], 'other')).ok, true);           // pid reused by another program
+    for (const who of ['serve-sim', 'unknown']) {
+      const r = reclaimCheck(pending({ helper_pid: 4242 }), opts([4242], who));
+      assert.equal(r.ok, false); assert.match(r.failed.join(), /4242 is alive/);
+    }
+    const st = reclaimCheck(pending(), opts([5151], 'serve-sim', { device: udid, pid: 5151 }));         // no pid recorded, but serve-sim runs for this device
+    assert.equal(st.ok, false); assert.match(st.failed.join(), /serve-sim state pid 5151/);
+    assert.equal(reclaimCheck(pending(), { ...opts([], 'gone'), pendingGone: null }).ok, false);        // callers that cannot check keep refusing
+    fs.mkdirSync(path.join(base, 'locks', 'OTHER'), { recursive: true });                               // a lock of that owner: alive holder blocks, exited one does not
+    fs.writeFileSync(path.join(base, 'locks', 'OTHER', 'holder.json'), JSON.stringify({ pid: 777, owner: 'fy-old', command: 'run' }));
+    assert.equal(reclaimCheck(pending(), opts([777], 'gone')).ok, false);
+    assert.equal(reclaimCheck(pending(), opts([], 'gone')).ok, true);
+    assert.equal(reclaimCheck({ ...pending(), start_pending: false, helper_pid: 9 }, opts([], 'gone')).ok, false);   // other leases: lock rule unchanged
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});
+
+test('CLI: hold reclaims a dead start_pending lease and logs it; stop by its owner releases it', () => isolated((dir, run) => {
+  const lf = path.join(dir, 'leases', `${udid}.json`);
+  fs.writeFileSync(lf, JSON.stringify(pending()));
+  let r = run('hold', '--udid', udid, '--owner', 'me', '--note', 'test', '--holder-pid', String(process.pid));
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(JSON.parse(r.stdout).reclaimed.reasons.join(), /helper start never completed/);
+  const log = fs.readFileSync(path.join(dir, 'runs.jsonl'), 'utf8');
+  assert.match(log, /"event":"reclaim"/); assert.match(log, /"from_owner":"fy-old"/);
+  fs.writeFileSync(lf, JSON.stringify(pending({ owner: 'me' })));
+  r = run('stop', '--udid', udid, '--owner', 'me');
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(JSON.parse(r.stdout).helper, /start never completed/);
+  assert.equal(fs.existsSync(lf), false);
+  assert.match(fs.readFileSync(path.join(dir, 'runs.jsonl'), 'utf8'), /"event":"clear_start_pending"/);
+}));

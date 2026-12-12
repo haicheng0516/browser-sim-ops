@@ -68,8 +68,12 @@ export function unlockStale(base, udid, owner, { alive, startOf, clock }) {
 // recorded PID, only while it is still serve-sim with matching device
 // metadata; a recycled PID or a replacement helper is never signalled.
 // identity(pid) -> 'gone' | 'serve-sim' | 'other' | 'unknown'.
-export async function stopOwnedHelper(lease, { alive, identity, readState, terminate, sleep, startOf = () => null, clock = null }) {
-  if (lease.start_pending) throw new Error('previous helper start outcome is unknown; inspect helper state/process before releasing the lease');
+export async function stopOwnedHelper(lease, { alive, identity, readState, terminate, sleep, startOf = () => null, clock = null, pendingGone = null }) {
+  if (lease.start_pending) {
+    const g = pendingGone?.(lease);
+    if (g?.ok) return `start never completed; ${g.why}`;
+    throw new Error(`previous helper start outcome is unknown${g ? ` (${g.why})` : ''}; inspect helper state/process before releasing the lease`);
+  }
   if (!lease.started_helper) return 'kept (not started by this owner)';
   const pid = lease.helper_pid;
   if (!Number.isInteger(pid) || pid <= 1) throw new Error('invalid owned helper PID; lease retained');
@@ -96,10 +100,28 @@ export async function stopOwnedHelper(lease, { alive, identity, readState, termi
   throw new Error(`helper pid ${pid} is still running; lease retained`);
 }
 
+// A start that never finished (start_pending) is resolved only when no helper can
+// be running for it: the recorded PID and the PID in serve-sim's state file for
+// this device are each gone or provably another program; an unidentifiable live
+// process counts as running. Returns { ok, why }.
+export function pendingHelperGone(lease, { alive, identity, readState }) {
+  const pids = [];
+  if (Number.isInteger(lease.helper_pid) && lease.helper_pid > 1) pids.push(['recorded helper', lease.helper_pid]);
+  let st = null;
+  try { st = readState(); } catch (e) { return { ok: false, why: `cannot read serve-sim state: ${e.message}` }; }
+  if (st && st.device === lease.udid && Number.isInteger(st.pid) && st.pid > 1 && st.pid !== lease.helper_pid) pids.push(['serve-sim state', st.pid]);
+  for (const [what, pid] of pids) {
+    if (!alive(pid)) continue;
+    const who = identity(pid);
+    if (who !== 'gone' && who !== 'other') return { ok: false, why: `${what} pid ${pid} is alive and ${who === 'serve-sim' ? 'is serve-sim' : 'cannot be identified'}` };
+  }
+  return { ok: true, why: pids.length ? `helper start never completed and ${pids.map(([w, p]) => `${w} pid ${p}`).join(', ')} is not serve-sim any more` : 'helper start never completed: no helper pid recorded and no serve-sim state for this device' };
+}
+
 // A lease of another owner is reclaimed only when every check proves nobody
 // is using it; anything that cannot be decided counts as "in use".
 // Returns { ok, passed: [...], failed: [...] } with one plain reason per check.
-export function reclaimCheck(lease, { base, udid, alive, startOf, clock, idleMs, now = Date.now() }) {
+export function reclaimCheck(lease, { base, udid, alive, startOf, clock, idleMs, now = Date.now(), pendingGone = null }) {
   const passed = [], failed = [];
   const check = (ok, why) => (ok ? passed : failed).push(why);
   if (lease.holder_pid != null) {
@@ -116,7 +138,10 @@ export function reclaimCheck(lease, { base, udid, alive, startOf, clock, idleMs,
   }
   // 1. the helper this lease registered is confirmed gone
   const pid = lease.helper_pid;
-  if (lease.start_pending) check(false, 'helper start outcome is unknown (start_pending)');
+  if (lease.start_pending) {
+    const g = pendingGone?.(lease);
+    check(!!g?.ok, g ? g.why : 'helper start outcome is unknown (start_pending)');
+  }
   else if (!Number.isInteger(pid) || pid <= 1) check(false, 'lease has no helper_pid (old format or borrowed helper); cannot tell whether the helper is gone');
   else if (!alive(pid)) check(true, `registered helper pid ${pid} has exited`);
   else if (lease.helper_started && lease.start_clock === clock) {
@@ -129,14 +154,17 @@ export function reclaimCheck(lease, { base, udid, alive, startOf, clock, idleMs,
   const dir = path.join(base, 'locks');
   let names = [];
   try { names = fs.readdirSync(dir); } catch (e) { if (e.code !== 'ENOENT') check(false, `cannot read command locks: ${e.message}`); }
-  const blocking = [];
+  const blocking = [], dead = [];
   for (const name of names) {
     if (name === udid || name.endsWith('.transition')) continue;
     const holder = readHolder(path.join(dir, name));
     if (!holder) blocking.push(`${name} (unreadable holder)`);
-    else if (holder.owner === lease.owner) blocking.push(`${name} (${holder.command})`);
+    else if (holder.owner !== lease.owner) continue;
+    else if (lease.start_pending && pendingGone && Number.isInteger(holder.pid) && holder.pid > 1 && !alive(holder.pid)) dead.push(`${name} (${holder.command}, pid ${holder.pid} exited)`);
+    else blocking.push(`${name} (${holder.command})`);
   }
-  check(!blocking.length, blocking.length ? `command lock present: ${blocking.join(', ')}` : 'no command lock held by that owner');
+  check(!blocking.length, blocking.length ? `command lock present: ${blocking.join(', ')}`
+    : dead.length ? `only stale command locks of that owner, holders exited: ${dead.join(', ')}` : 'no command lock held by that owner');
   // 3 and 4. idle window
   const minutes = Math.round(idleMs / 60000 * 10) / 10;
   if (!Number.isFinite(idleMs) || idleMs <= 0) {
