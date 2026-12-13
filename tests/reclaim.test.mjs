@@ -112,7 +112,7 @@ test('start refuses and keeps the lease when any check fails, naming the failed 
     [{ lease: { ...dead, helper_started: null }, alive: [123, 456] }, /cannot be compared/],
     [{ lease: { owner: 'old', udid, acquired_at: ago(3 * 24 * 60) } }, /no helper_pid/],
     [{ lease: { ...dead, started_helper: false, helper_pid: null } }, /no helper_pid/],
-    [{ lease: { ...dead, start_pending: true } }, /start_pending/],
+    [{ lease: { ...dead, start_pending: true } }, /serve-sim state pid \d+ is alive/], // #13 起 start_pending 要查实 helper 不在才收，拒时写出还活着的 PID
     [{ lease: dead, runs: [{ at: ago(5), udid: OTHER, owner: 'old', status: 'ok' }] }, /less than 30 min ago/],
     [{ lease: { ...dead, acquired_at: ago(5) } }, /lease acquired at .* \(less than 30 min/],
     [{ lease: { ...dead, acquired_at: 'fixture' } }, /acquired_at is missing or unreadable/],
