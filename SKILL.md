@@ -127,6 +127,7 @@ node "$S" pause|resume --udid <UDID>
 
 - 不绕过 simops 直接 `curl` 助手：simops 每次最多等 10 秒，`curl` 默认一直等（曾卡 13 分钟）。查原因非要用，必须带 `-m 10`。
 - 先确认 App 在前台，等几秒再 `ax` 一次。
+- 模拟器里“App 无障碍”开关关着时（XCUITest 正常结束会把它关掉），除桌面外的 App 都只回空树。`start` 和第一次读不到时 simops 会自动打开它（输出里的 `app_ax`），在跑的 App 不用重启；`app_ax.state` 是 `failed` 再按下面处理。
 - 还读不到，且助手是自己启动的（`start` 输出 `started_helper: true`）：`stop` 再 `start`，只重启一次；别人启动的不动。
 - 仍读不到：`xcrun simctl io <UDID> screenshot` 看图，用能指定 UDID 的平台模拟器工具按坐标点，点完再截图核对；没有这种工具就报缺口。`run` 的坐标点按也要先读到界面，这时用不了。
 
