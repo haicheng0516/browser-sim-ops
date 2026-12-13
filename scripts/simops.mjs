@@ -26,6 +26,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { runPlan, validatePlan, flattenAx, summarize, StepError } from './lib/engine.mjs';
 
+import { appAxOn, withAppAx } from './lib/appax.mjs';
 import { withDeviceLock, stopOwnedHelper, unlockStale, reclaimCheck, pendingHelperGone } from './lib/lifecycle.mjs';
 
 const EXIT = { ok: 0, failed: 1, usage: 2, unknown: 3, busy: 4, paused: 5 };
@@ -59,6 +60,17 @@ function normalizeUdid(value) {
     throw usage('--udid must be a simulator UDID (8-4-4-4-12 hex)');
   return value.toUpperCase();
 }
+
+// ---------- AX reads ----------
+
+const validAx = raw => { try { flattenAx(raw); return true; } catch { return false; } };
+/** One /ax read that turns app accessibility on the first time the screen is unreadable (S1-49). */
+const axReader = (udid, read) => withAppAx(read, validAx, () => appAxOn(udid, stateDir()));
+const fetchAx = h => async () => {
+  const r = await fetch(`${h.http}/ax`, { signal: AbortSignal.timeout(10000) });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+};
 
 // ---------- local state (outside any repo) ----------
 
@@ -357,11 +369,12 @@ async function cmdDoctor(o) {
     if (h) {
       const a = performance.now();
       try {
-        const r = await fetch(`${h.http}/ax`, { signal: AbortSignal.timeout(10000) });
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const snap = flattenAx(await r.json());
-        ax = { state: 'readable', elements: snap.elements.length };
-      } catch (e) { ax = { state: e.code === 'bad_snapshot' ? 'no_valid_screen' : 'unreadable', error: e.message }; }
+        const read = axReader(o.udid, fetchAx(h));
+        try {
+          const snap = flattenAx(await read());
+          ax = { state: 'readable', elements: snap.elements.length };
+        } finally { if (read.tried()) ax.app_ax = read.tried(); }
+      } catch (e) { ax = { state: e.code === 'bad_snapshot' ? 'no_valid_screen' : 'unreadable', error: e.message, ...(ax.app_ax ? { app_ax: ax.app_ax } : {}) }; }
       ax.ms = Math.round(performance.now() - a);
     }
     report.device = {
@@ -499,7 +512,9 @@ async function cmdStart(o) {
   const rec = { ...lease, start_pending: false, started_helper: owns, helper_pid: owns ? h.pid : null,
     helper_started: owns ? hStarted : null, start_clock: START_CLOCK, helper_command: owns ? helperCommand : null };
   replaceLease(lf, rec);
-  out({ status: 'ok', ...(reclaimed ? { reclaimed } : {}), reused_helper: !startedNow, started_helper: owns, helper_pid: h.pid, url: h.url, start_ms: Math.round(performance.now() - t0) });
+  // Apps are readable only while app accessibility is on; a clean XCUITest run turns it off (S1-49).
+  const appAx = appAxOn(o.udid, stateDir());
+  out({ status: 'ok', ...(reclaimed ? { reclaimed } : {}), reused_helper: !startedNow, started_helper: owns, helper_pid: h.pid, url: h.url, start_ms: Math.round(performance.now() - t0), app_ax: appAx });
 }
 
 async function cmdAx(o) {
@@ -509,9 +524,11 @@ async function cmdAx(o) {
   const h = await helperFor(o.udid);
   if (!h) throw Object.assign(new Error('no serve-sim helper for this UDID; run start first'), { exit: EXIT.failed });
   const t0 = performance.now();
-  const raw = await (await fetch(`${h.http}/ax`, { signal: AbortSignal.timeout(10000) })).json();
+  const read = axReader(o.udid, fetchAx(h));
+  const raw = await read();
   const fg = await (await fetch(`${h.http}/foreground`, { signal: AbortSignal.timeout(5000) })).json().catch(() => ({}));
-  out({ foreground: fg.bundleId ?? null, ax_ms: Math.round(performance.now() - t0), ...summarize(flattenAx(raw), limit, null, limit) });
+  if (read.tried()?.state === 'failed' && !validAx(raw)) throw new Error(`AX response has no valid screen frame; turning app accessibility on failed: ${read.tried().error}`);
+  out({ foreground: fg.bundleId ?? null, ax_ms: Math.round(performance.now() - t0), ...(read.tried() ? { app_ax: read.tried() } : {}), ...summarize(flattenAx(raw), limit, null, limit) });
 }
 
 function readPlan(o) {
@@ -566,10 +583,12 @@ async function cmdRun(o, plan) {
   if (!h) throw Object.assign(new Error(`serve-sim helper not running for this UDID; run start again${reclaimed ? ` (lease reclaimed from "${reclaimed.from_owner}" and now held by "${o.owner}")` : ''}`), { exit: EXIT.failed, ...(reclaimed ? { reclaimed } : {}) });
   const t = await openTransport(h, pauseFile(o.udid));
   activeTransport = t;
+  t.readAx = axReader(o.udid, t.readAx);
   let result;
   try { result = await runPlan(plan, t); }
   catch (e) { if (e.code === 'bad_plan') throw usage(e.message); throw e; }
   finally { activeTransport = null; t.close(); }
+  if (t.readAx.tried()) result.app_ax = t.readAx.tried();
   if (o.screenshot && interrupt.hit) result.screenshot = { skipped: 'interrupted' };
   else if (o.screenshot && o.screenshot !== true) {
     const a = performance.now();
