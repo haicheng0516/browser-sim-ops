@@ -59,23 +59,22 @@ node "$S" doctor --udid <UDID>
 ```bash
 node "$S" start   --udid <UDID> --owner <任务名>        # 复用或启动 serve-sim，并登记占用
 node "$S" hold    --udid <UDID> --owner <任务名> --note <说明> [--work <作业号>] [--holder-pid <PID>]
-node "$S" release --udid <UDID> --owner <任务名> --note <说明> [--work <作业号>]
+node "$S" release --udid <UDID> --owner <任务名> --note <说明> [--work <作业号>]   # 归还，连自己启动的 helper 一起关
 node "$S" ax      --udid <UDID> [--limit N]             # 读一次界面：类型|label|id=..|x,y,w,h
 node "$S" check   --plan plan.json                      # 离线校验计划，不碰设备
 node "$S" run     --udid <UDID> --owner <任务名> --plan plan.json|- [--screenshot out.png] [--pause-file F]
-node "$S" stop    --udid <UDID> --owner <任务名>        # 只关自己启动的 helper，保留任务登记
+node "$S" stop    --udid <UDID> --owner <任务名>        # 只关自己启动的 helper，有任务登记就留着
 node "$S" unlock  --udid <UDID> --owner <任务名>        # 命令被强杀留下锁、持锁进程已不在时才移除
 node "$S" pause|resume --udid <UDID>
 ```
 
 - 只装包或跑 XCTest 用 `hold` 登记（关机也可），直接照上面的命令写就行：不给 `--holder-pid` 时按空闲算，30 分钟没动静才会被别人收回。活儿超过 30 分钟，中途用相同三项再 `hold` 一次重新计时；有常驻进程（如调度程序）才给 `--holder-pid`，它在就一直占着，它退出登记即可收回。
 - 同 owner+note+work 可重入；换任务先 `release` 上一个。`release` 用相同三项，不匹配时退出 0、`released:false`。
-- `start/stop` 管画面 helper，`hold/release` 管任务登记，可并存。
-- 被占用：退出 4，JSON `state:"SIM_BUSY"`（登记冲突带 `holder.owner`、`holder.note`），stderr `SIM_BUSY <UDID>`。等空出后重试，不问人，不抢占。
+- 被占用：退出 4，JSON `state:"SIM_BUSY"`（登记冲突带 `holder.owner`、`holder.note`），stderr `SIM_BUSY <UDID>`。不抢占、不问人：有总控时写一行 `SIM_BUSY <UDID>` 停下，由总控等空出后重试；单独用时自己等，最多 30 分钟，还占着就写明占用方停下。
 - 无主的旧登记由 `hold/start/run` 自动收回（记入 `runs.jsonl`）；空闲窗口 `SIMOPS_RECLAIM_IDLE_MIN`，默认 30 分钟。
 - 启动没走完的登记（`start_pending`）：查实没有 helper 在跑（登记的 PID 和 serve-sim 状态文件里的 PID 都已退出或不是 serve-sim），该占用方的命令锁也没有活着的持有者，就按无主收回或由原占用方 `stop`/`start` 清掉，记入 `runs.jsonl`；查不实的照旧不收。
 - `unlock` 后先核清上次 `run` 最后一个动作的结果再继续。遗留 `.transition` 不自动恢复，确认该设备所有命令已停后人工移除。
-- 收尾必须执行 `stop` 或 `release` 并检查结果；失败不能删 lease 伪装释放。临时计划要有成功/失败/中断都执行的清理。
+- 收尾：`hold` 过的用 `release`（登记和任务里自己启动的 helper 一起收；借用的、`hold` 之前就开着的画面不动），只 `start` 过的用 `stop`。检查结果：`released:false` 是没归还；带 `helper_error` 是 helper 没能确认关掉、设备还占着，查清后再 `stop`。失败不能删 lease 伪装释放。临时计划要有成功/失败/中断都执行的清理。
 - `stop` 不关模拟器和浏览器页。外部工具不受本脚本锁约束，换工具前也要确认占用。
 - 模拟器只在后台用：未启动就 `xcrun simctl boot <UDID>`，不 `open -a Simulator`、不抢焦点；截图用 simops 或 `xcrun simctl io <UDID> screenshot`。用户要看画面才开窗口。不新建设备。IDB 不是依赖（Xcode 27 上不可用）。
 
@@ -110,6 +109,8 @@ node "$S" pause|resume --udid <UDID>
 
 ### 3.4 读结果
 
+认状态，不只看退出码数字（别的工作流同一个数字意思不同）：`SIM_BUSY` 被占用、`NEED_LOGIN` 要登录、`paused` 用户暂停、`unknown` 提交结果未知。
+
 `run` 输出 JSON：`status`、`steps`（对象数组，`i` 从 0，同 `error.step`；含耗时和 `observed`）、`ax_invalid_reads`、`commit`、`warnings`、`final`。`actions_attempted` − `actions` = 只发出一部分的步骤；都不证明设备已处理。`--screenshot` 在终态观察完成后截。
 
 `final`：`matched`（含 `matched_count`/`matched_omitted`）、`elements`（屏内，命中/弹窗/可交互优先）、`offscreen` `{count, elements}`、`truncated`/`omitted`；看更多用 `ax --limit N`。`final.elements`、`final.matched`、`final.offscreen.elements`、`warnings` 都是字符串数组，每项 `类型|label|id=..|value=..|x,y,w,h`，按 `|` 拆；只有 `error.candidates` 是对象数组。读取失败时只有 `final.error`，`ax` 同结构。`check` 的 `steps` 是步数。
@@ -120,7 +121,7 @@ node "$S" pause|resume --udid <UDID>
 | `failed` | 1 | 后续未执行；看 `error.step`，重新观察再计划，不原样重跑 |
 | `error` | 2 | 参数或计划错，一步未执行 |
 | `unknown` | 3 | 提交已发出没看到结果：只读核验（刷新、查记录），绝不重发 |
-| `error` | 4 | `SIM_BUSY`：等空出后重试；无此状态按错误信息处理 |
+| `error` | 4 | `state` 是 `SIM_BUSY`：照 3.2“被占用”做；无此状态按错误信息处理 |
 | `paused` | 5 | 用户暂停或第一次中断。看 `stopped_before`/`error.step`；`error.action_sent: true` 已发出不可撤回；`error.partial: true` 只发出一部分，先观察再决定补齐或撤回，不能直接续跑 |
 
 ### 3.5 界面读不到
