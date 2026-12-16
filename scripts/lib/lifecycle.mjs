@@ -142,6 +142,7 @@ export function reclaimCheck(lease, { base, udid, alive, startOf, clock, idleMs,
     const g = pendingGone?.(lease);
     check(!!g?.ok, g ? g.why : 'helper start outcome is unknown (start_pending)');
   }
+  else if (lease.held_at != null && !lease.started_helper) check(true, 'task held without a holder process; the idle window decides');
   else if (!Number.isInteger(pid) || pid <= 1) check(false, 'lease has no helper_pid (old format or borrowed helper); cannot tell whether the helper is gone');
   else if (!alive(pid)) check(true, `registered helper pid ${pid} has exited`);
   else if (lease.helper_started && lease.start_clock === clock) {
@@ -181,8 +182,9 @@ export function reclaimCheck(lease, { base, udid, alive, startOf, clock, idleMs,
   } catch (e) { if (e.code !== 'ENOENT') { logOk = false; check(false, `cannot read runs.jsonl: ${e.message}`); } }
   if (logOk) check(last === null || now - last >= idleMs,
     last === null ? 'no activity of that owner in runs.jsonl' : `last activity of that owner at ${new Date(last).toISOString()} (${now - last >= idleMs ? 'more' : 'less'} than ${minutes} min ago)`);
-  const acquired = Date.parse(lease.acquired_at);
+  const since = lease.held_at ?? lease.acquired_at, what = lease.held_at != null ? 'task held' : 'lease acquired';
+  const acquired = Date.parse(since);
   if (!Number.isFinite(acquired)) check(false, 'lease acquired_at is missing or unreadable');
-  else check(now - acquired >= idleMs, `lease acquired at ${lease.acquired_at} (${now - acquired >= idleMs ? 'more' : 'less'} than ${minutes} min ago)`);
+  else check(now - acquired >= idleMs, `${what} at ${since} (${now - acquired >= idleMs ? 'more' : 'less'} than ${minutes} min ago)`);
   return { ok: !failed.length, passed, failed };
 }

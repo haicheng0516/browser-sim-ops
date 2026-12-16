@@ -19,6 +19,8 @@
 //
 // hold/start/run reclaim conflicting leases only when provably abandoned
 // (see reclaimReasons); SIMOPS_RECLAIM_IDLE_MIN sets the idle window (default 30).
+// hold without --holder-pid is judged by that idle window alone; hold again with
+// the same owner/note/work to restart it during a longer job.
 
 import { spawnSync, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -333,7 +335,8 @@ const pendingGoneFor = udid => lease => pendingHelperGone({ ...lease, udid },
 function reclaimReasons(o, lease) {
   const check = reclaimCheck(lease, { base: stateDir(), udid: o.udid, alive, startOf: processStart, clock: START_CLOCK, idleMs: idleWindowMs(), pendingGone: pendingGoneFor(o.udid) });
   if (!check.ok)
-    throw Object.assign(new Error(`device leased by "${lease.owner}" since ${lease.acquired_at}; not reclaimed because: ${check.failed.join('; ')}. Wait for the owner to release the device`),
+    throw Object.assign(new Error(`device leased by "${lease.owner}" since ${lease.acquired_at}; not reclaimed because: ${check.failed.join('; ')}. ${lease.owner === o.owner && lease.note
+      ? `This is your own task: finish it with release --udid ${o.udid} --owner ${o.owner} --note "${lease.note}"${lease.work ? ` --work "${lease.work}"` : ''}, then hold again` : 'Wait for the owner to release the device'}`),
       { exit: EXIT.busy, busy: true, holder: { ...lease, note: lease.note ?? '' }, reclaim: { refused: check.failed, passed: check.passed } });
   return check.passed;
 }
@@ -408,17 +411,21 @@ function cmdHold(o) {
   const file = leaseFile(o.udid);
   let lease = readJson(file);
   if (!lease && fs.existsSync(file)) throw new Error('invalid lease file; not taking over');
-  const pid = Number(o['holder-pid'] ?? process.ppid);
-  if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 2147483647 || (o['holder-pid'] && !/^\d+$/.test(o['holder-pid'])))
+  // Without --holder-pid no process is recorded: the caller is often a shell that exits at once,
+  // so its exit proves nothing. Such a task stays held until it has been idle for the idle window.
+  const pid = o['holder-pid'] === undefined ? null : Number(o['holder-pid']);
+  if (pid !== null && (!/^\d+$/.test(o['holder-pid']) || !Number.isSafeInteger(pid) || pid <= 1 || pid > 2147483647))
     throw usage('--holder-pid must be a process ID greater than 1');
   const reentered = !!lease && taskMatches(lease, o);
   const conflict = lease && !reentered && (lease.owner !== o.owner || lease.note);
   const reasons = conflict ? reclaimReasons(o, lease) : null;
-  const started = processStart(pid);
-  if (!started) throw new Error(`cannot establish start time of holder pid ${pid}; task lease unchanged`);
+  const started = pid === null ? null : processStart(pid);
+  if (pid !== null && !started) throw new Error(`cannot establish start time of holder pid ${pid}; task lease unchanged`);
   const reclaimed = reasons && recordReclaim(o, lease, reasons);
   if (reclaimed && (lease.owner !== o.owner || !(lease.started_helper || lease.start_pending))) lease = null;
-  replaceLease(file, { ...(lease ?? newLease(o)), note: o.note, work: o.work, holder_pid: pid, holder_started: started });
+  const { holder_pid, holder_started, held_at, ...base } = lease ?? newLease(o);
+  replaceLease(file, { ...base, note: o.note, work: o.work,
+    ...(pid === null ? { held_at: new Date().toISOString() } : { holder_pid: pid, holder_started: started }) });
   out({ ok: true, udid: o.udid, owner: o.owner, note: o.note, work: o.work, reentered, ...(reclaimed && { reclaimed }) });
 }
 
@@ -433,7 +440,7 @@ function cmdRelease(o) {
   // Keep cleanup responsibility if a helper start is unresolved or its exit cannot be proven.
   const helperStarted = lease.helper_started && lease.start_clock === START_CLOCK ? processStart(lease.helper_pid) : null;
   if (lease.start_pending || (lease.started_helper && alive(lease.helper_pid) && (!helperStarted || helperStarted === lease.helper_started))) {
-    const { note, work, holder_pid, holder_started, ...view } = lease;
+    const { note, work, holder_pid, holder_started, held_at, ...view } = lease;
     replaceLease(file, view);
   } else fs.rmSync(file);
   out({ ok: true, released: true });

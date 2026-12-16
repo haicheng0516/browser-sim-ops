@@ -43,6 +43,7 @@ node "$S" doctor --udid <UDID>
 5. 页面变化后重读，不沿用旧 ref/坐标。
 6. 下拉、勾选用 DOM 方式设置，不猜坐标。
 7. 只在看视觉或找不到控件时截图。
+8. 要登录就停下这一步：写明是哪个站、登录页开在哪，等用户登；登好从这一步接着做。不反复重试，不代填账号密码和验证码；用不着它的活可以先做完。
 
 ## 3. 模拟器
 
@@ -67,7 +68,8 @@ node "$S" unlock  --udid <UDID> --owner <任务名>        # 命令被强杀留�
 node "$S" pause|resume --udid <UDID>
 ```
 
-- 只装包或跑 XCTest 用 `hold` 登记（关机也可）；经短命包装进程调用时传实际任务的 `--holder-pid`。同 owner+note+work 可重入；`release` 用相同三项，不匹配时退出 0、`released:false`。
+- 只装包或跑 XCTest 用 `hold` 登记（关机也可），直接照上面的命令写就行：不给 `--holder-pid` 时按空闲算，30 分钟没动静才会被别人收回。活儿超过 30 分钟，中途用相同三项再 `hold` 一次重新计时；有常驻进程（如调度程序）才给 `--holder-pid`，它在就一直占着，它退出登记即可收回。
+- 同 owner+note+work 可重入；换任务先 `release` 上一个。`release` 用相同三项，不匹配时退出 0、`released:false`。
 - `start/stop` 管画面 helper，`hold/release` 管任务登记，可并存。
 - 被占用：退出 4，JSON `state:"SIM_BUSY"`（登记冲突带 `holder.owner`、`holder.note`），stderr `SIM_BUSY <UDID>`。等空出后重试，不问人，不抢占。
 - 无主的旧登记由 `hold/start/run` 自动收回（记入 `runs.jsonl`）；空闲窗口 `SIMOPS_RECLAIM_IDLE_MIN`，默认 30 分钟。

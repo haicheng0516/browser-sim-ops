@@ -194,3 +194,33 @@ test('hold checks the existing task before the new holder and audits a same-owne
   assert.equal(JSON.parse(r.after).note, 'install');
   assert.notEqual(JSON.parse(r.after).acquired_at, lease.acquired_at);
 }));
+
+test('a hold without a holder process stays in use for the idle window, then is reclaimed', () => fixture(run => {
+  const task = { owner: 'old', udid, acquired_at: ago(50), held_at: ago(5), started_helper: false, helper_pid: null, note: 'XCTest', work: 'W' };
+  for (const command of ['hold', 'start', 'run']) {
+    const input = { lease: task, command };
+    const busy = run(input);
+    assert.equal(busy.status, 4, busy.stdout);
+    assert.equal(busy.out.state, 'SIM_BUSY');
+    assert.ok(busy.out.reclaim.refused.some(x => /task held at .* \(less than 30 min/.test(x)), busy.stdout);
+    assert.equal(busy.before, busy.after);
+    const idle = { ...task, held_at: ago(31) };
+    const active = run({ ...input, lease: idle, runs: [{ at: ago(5), udid, owner: 'old', status: 'ok' }] });
+    assert.equal(active.status, 4, 'recent activity of that owner keeps the task');
+    const r = run({ ...input, lease: idle, ...(command === 'run' && { helper: null }) });
+    assert.equal(r.status, command === 'run' ? 1 : 0, r.stdout);
+    assert.equal(r.out.reclaimed.from_owner, 'old');
+    assert.equal(JSON.parse(r.after).owner, 'new');
+    assert.deepEqual(r.log[0].previous_lease, idle);
+  }
+  const helperAlive = run({ lease: { ...dead, note: 'XCTest', work: '', held_at: ago(90) }, alive: [123, 456], command: 'hold' });
+  assert.equal(helperAlive.status, 4, 'a running helper of that owner still counts as in use');
+}));
+
+test('a same-owner task change without a holder process is refused with the way out', () => fixture(run => {
+  const task = { owner: 'old', udid, acquired_at: ago(5), held_at: ago(5), started_helper: false, helper_pid: null, note: 'XCTest', work: 'W' };
+  const r = run({ lease: task, owner: 'old', command: 'hold' });
+  assert.equal(r.status, 4, r.stdout);
+  assert.match(r.out.error, /release .*--note "XCTest" --work "W"/);
+  assert.equal(r.before, r.after);
+}));
