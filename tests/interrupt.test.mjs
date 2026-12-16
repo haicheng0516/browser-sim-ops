@@ -546,29 +546,60 @@ test('shutdown device: hold, reenter, refuse conflicts, release and hand over wi
     assert.deepEqual(f.entries(), []);
   }));
 
-test('hold and release restore a view lease; start and stop preserve a task on that view', () => {
-  const view = { udid: UDID, owner: 't', started_helper: true, helper_pid: 4242, acquired_at: 'original' };
-  return withFixture({ lease: view, cfg: { alive: [process.pid, 4242], booted: true } }, async f => {
-    const hold = taskArgs('hold', 't', 'install', '--work', 'W1');
-    const release = taskArgs('release', 't', 'install', '--work', 'W1');
-    assert.equal((await f.launch(hold).done).code, 0);
-    assert.equal((await f.launch(release).done).json().released, true);
-    assert.deepEqual(leaseOf(f), view);
-    assert.equal((await f.launch(hold).done).code, 0);
-    const task = leaseOf(f);
-    for (const cmd of ['start', 'stop']) {
-      const r = await f.launch([cmd, '--udid', UDID, '--owner', 't']).done;
-      assert.equal(r.code, 0, r.out);
-      for (const k of ['acquired_at', 'note', 'work', 'held_at'])
-        assert.equal(leaseOf(f)[k], task[k]);
-    }
-    assert.equal(leaseOf(f).started_helper, false);
-    assert.equal(leaseOf(f).helper_pid, null);
-    assert.deepEqual(f.entries().filter(e => e.signal).map(e => e.pid), [4242]);
-    assert.equal((await f.launch(release).done).json().released, true);
-    assert.equal(fs.existsSync(f.leaseFile), false);
-  });
-});
+test('release also stops the helper this owner started; another owner releasing touches nothing', () => withFixture({
+  lease: { udid: UDID, owner: 't', started_helper: true, helper_pid: 4242, acquired_at: 'original' }, cfg: { alive: [process.pid, 4242] },
+}, async f => {
+  const signals = () => f.entries().filter(e => e.signal).map(e => e.pid);
+  assert.equal((await f.launch(taskArgs('hold')).done).code, 0);
+  assert.equal((await f.launch(taskArgs('release', 'other')).done).json().released, false);
+  assert.deepEqual(signals(), []);
+  const r = (await f.launch(taskArgs('release')).done).json();
+  assert.equal(r.released, true);
+  assert.match(r.helper, /verified exited/);
+  assert.deepEqual(signals(), [4242]);
+  assert.equal(fs.existsSync(f.leaseFile), false);
+  assert.equal((await f.launch(taskArgs('hold', 'other')).done).code, 0, 'the next owner can hold at once');
+}));
+
+test('release leaves a borrowed helper running and frees the device', () => withFixture({
+  lease: { udid: UDID, owner: 't', note: 'XCTest', work: '', started_helper: false, helper_pid: null },
+}, async f => {
+  const r = (await f.launch(taskArgs('release')).done).json();
+  assert.equal(r.released, true);
+  assert.match(r.helper, /^kept/);
+  assert.equal(f.entries().some(e => e.signal), false);
+  assert.equal(fs.existsSync(f.leaseFile), false);
+}));
+
+test('release ends the task but keeps a helper on record when it cannot be proven to be ours', () => withFixture({
+  lease: { udid: UDID, owner: 't', note: 'XCTest', work: '', started_helper: true, helper_pid: 4242 }, cfg: { args: { 4242: '/usr/bin/some-other-tool' } },
+}, async f => {
+  const r = await f.launch(taskArgs('release')).done;
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.json().released, true);
+  assert.match(r.json().helper_error, /lease retained/);
+  assert.equal(f.entries().some(e => e.signal), false);
+  assert.equal(leaseOf(f).helper_pid, 4242);
+  assert.equal('note' in leaseOf(f), false);
+}));
+
+test('start and stop preserve a task on that view', () => withFixture({
+  lease: { udid: UDID, owner: 't', started_helper: true, helper_pid: 4242, acquired_at: 'original' }, cfg: { alive: [process.pid, 4242], booted: true },
+}, async f => {
+  assert.equal((await f.launch(taskArgs('hold', 't', 'install', '--work', 'W1')).done).code, 0);
+  const task = leaseOf(f);
+  for (const cmd of ['start', 'stop']) {
+    const r = await f.launch([cmd, '--udid', UDID, '--owner', 't']).done;
+    assert.equal(r.code, 0, r.out);
+    for (const k of ['acquired_at', 'note', 'work', 'held_at'])
+      assert.equal(leaseOf(f)[k], task[k]);
+  }
+  assert.equal(leaseOf(f).started_helper, false);
+  assert.equal(leaseOf(f).helper_pid, null);
+  assert.deepEqual(f.entries().filter(e => e.signal).map(e => e.pid), [4242]);
+  assert.equal((await f.launch(taskArgs('release', 't', 'install', '--work', 'W1')).done).json().released, true);
+  assert.equal(fs.existsSync(f.leaseFile), false);
+}));
 
 test('hold rejects an empty note, invalid pid or unreadable holder start before altering a lease', () =>
   withFixture({ cfg: { psFails: true } }, async f => {

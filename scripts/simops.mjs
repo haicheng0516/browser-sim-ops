@@ -6,7 +6,7 @@
 //   simops.mjs doctor  [--udid U]
 //   simops.mjs start   --udid U --owner NAME
 //   simops.mjs hold    --udid U --owner NAME --note N [--work W] [--holder-pid PID]
-//   simops.mjs release --udid U --owner NAME --note N [--work W]
+//   simops.mjs release --udid U --owner NAME --note N [--work W]   (also stops the helper this owner started)
 //   simops.mjs ax      --udid U [--limit N]
 //   simops.mjs check   --plan FILE|- [--udid U]        (offline plan format check; no device, lease or lock)
 //   simops.mjs run     --udid U --owner NAME --plan FILE|- [--screenshot OUT.png] [--pause-file F]
@@ -468,7 +468,17 @@ function cmdHold(o) {
   out({ ok: true, udid: o.udid, owner: o.owner, note: o.note, work: o.work, reentered, ...(reclaimed && { reclaimed }) });
 }
 
-function cmdRelease(o) {
+/** Stop the helper this lease started (never a borrowed one); throws when that cannot be proven. */
+async function endHelper(o, lease) {
+  const helper = await stopOwnedHelper(lease, {
+    alive, identity: pid => processIdentity(pid, o.udid, lease.helper_command), startOf: processStart, clock: START_CLOCK, readState: () => helperState(o.udid),
+    terminate: pid => process.kill(pid, 'SIGTERM'), sleep, pendingGone: pendingGoneFor(o.udid),
+  });
+  if (lease.start_pending) fs.appendFileSync(path.join(stateDir(), 'runs.jsonl'), JSON.stringify({ at: new Date().toISOString(), udid: o.udid, owner: o.owner, event: 'clear_start_pending', command: o._, reason: helper, previous_lease: lease }) + '\n', { mode: 0o600 });
+  return helper;
+}
+
+async function cmdRelease(o) {
   const file = leaseFile(o.udid);
   const lease = readJson(file);
   if (!lease && fs.existsSync(file)) throw new Error('invalid lease file; not releasing');
@@ -476,13 +486,17 @@ function cmdRelease(o) {
     out({ ok: true, released: false, reason: lease ? 'task_mismatch' : 'no_lease' });
     return;
   }
-  // Keep cleanup responsibility if a helper start is unresolved or its exit cannot be proven.
-  const helperStarted = lease.helper_started && lease.start_clock === START_CLOCK ? processStart(lease.helper_pid) : null;
-  if (lease.start_pending || (lease.started_helper && alive(lease.helper_pid) && (!helperStarted || helperStarted === lease.helper_started))) {
+  let helper;
+  try { helper = await endHelper(o, lease); }
+  catch (e) {
+    // The task ends, but the helper stays on record until its exit is proven: the device is not free yet.
     const { note, work, holder_pid, holder_started, held_at, ...view } = lease;
     replaceLease(file, view);
-  } else fs.rmSync(file);
-  out({ ok: true, released: true });
+    out({ ok: true, released: true, helper_error: e.message });
+    return;
+  }
+  fs.rmSync(file);
+  out({ ok: true, released: true, helper });
 }
 
 async function cmdStart(o) {
@@ -670,11 +684,7 @@ async function cmdStop(o) {
     out({ status: 'ok', note: 'no lease held; nothing released' }); return;
   }
   if (lease.owner !== o.owner) throw Object.assign(new Error(`lease belongs to "${lease.owner}"; not releasing`), { exit: EXIT.busy });
-  const helper = await stopOwnedHelper(lease, {
-    alive, identity: pid => processIdentity(pid, o.udid, lease.helper_command), startOf: processStart, clock: START_CLOCK, readState: () => helperState(o.udid),
-    terminate: pid => process.kill(pid, 'SIGTERM'), sleep, pendingGone: pendingGoneFor(o.udid),
-  });
-  if (lease.start_pending) fs.appendFileSync(path.join(stateDir(), 'runs.jsonl'), JSON.stringify({ at: new Date().toISOString(), udid: o.udid, owner: o.owner, event: 'clear_start_pending', command: 'stop', reason: helper, previous_lease: lease }) + '\n', { mode: 0o600 });
+  const helper = await endHelper(o, lease);
   const res = { status: 'ok', helper };
   if (lease.note) {
     replaceLease(lf, { ...lease, started_helper: false, helper_pid: null, helper_started: null,
