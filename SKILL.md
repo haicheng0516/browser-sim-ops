@@ -24,7 +24,7 @@ S="<本技能目录>/scripts/simops.mjs"
 node "$S" doctor --udid <UDID>
 ```
 
-顶层：`node`、`xcode`、`booted`、`serve_sim`、`ready`；`device` 下（带 `--udid` 才有）：`helper`（absent/healthy/unhealthy）、`ax`（readable/no_valid_screen/unreadable）、`lease`、`paused`。`client_view` 固定 `unknown`。
+顶层：`node`、`xcode`、`booted`、`serve_sim`、`ready`；`device` 下（带 `--udid` 才有）：`helper`（absent/healthy/unhealthy）、`ax`（readable/no_valid_screen/unreadable）、`lease`、`paused`。`client_view` 固定 `unknown`。`serve_sim` 写明用的是哪份：`from`（`SIMOPS_SERVE_SIM`、`PATH`、`npx-cache@版本`、`orca@版本`）和 `path`；都没有时是 null，`serve_sim_missing` 给出装法。
 
 | 场景 | 首选 | 补充 |
 |---|---|---|
@@ -144,7 +144,7 @@ node "$S" pause|resume --udid <UDID>
 
 ## 5. 环境与停止条件
 
-- 参考 serve-sim 0.1.48（可设 `SIMOPS_SERVE_SIM`，脚本不下载）。`doctor` 只查依赖，首次先在非业务页核验输入和释放。
+- 参考 serve-sim 0.1.48。自动按 `SIMOPS_SERVE_SIM`、PATH、npx 缓存、Orca.app 自带（0.1.47 起、0.2.0 以下）的顺序找，不用自己找路径、每条命令带变量；都没有才报缺，脚本不下载。Orca 的文件只读使用，不改、不复制。`doctor` 只查依赖，首次先在非业务页核验输入和释放。
 - 事件发出不等于输入生效；首调用超时不重发可能已执行的输入。
 - 启动结果未知、helper 不健康、身份变化、锁冲突：保留记录并停，不循环重启或抢占。
 
