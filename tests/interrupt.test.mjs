@@ -546,8 +546,20 @@ test('shutdown device: hold, reenter, refuse conflicts, release and hand over wi
     assert.deepEqual(f.entries(), []);
   }));
 
-test('release also stops the helper this owner started; another owner releasing touches nothing', () => withFixture({
-  lease: { udid: UDID, owner: 't', started_helper: true, helper_pid: 4242, acquired_at: 'original' }, cfg: { alive: [process.pid, 4242] },
+test('a view opened before the task is given back by release, not closed', () => {
+  const view = { udid: UDID, owner: 't', started_helper: true, helper_pid: 4242, acquired_at: 'original' };
+  return withFixture({ lease: view, cfg: { alive: [process.pid, 4242] } }, async f => {
+    for (let i = 0; i < 2; i++) assert.equal((await f.launch(taskArgs('hold')).done).code, 0);
+    const r = (await f.launch(taskArgs('release')).done).json();
+    assert.equal(r.released, true);
+    assert.match(r.helper, /^kept/);
+    assert.equal(f.entries().some(e => e.signal), false);
+    assert.deepEqual(leaseOf(f), view);
+  });
+});
+
+test('release also stops the helper started during the task; another owner releasing touches nothing', () => withFixture({
+  lease: { udid: UDID, owner: 't', note: 'XCTest', work: '', started_helper: true, helper_pid: 4242, acquired_at: 'original' }, cfg: { alive: [process.pid, 4242] },
 }, async f => {
   const signals = () => f.entries().filter(e => e.signal).map(e => e.pid);
   assert.equal((await f.launch(taskArgs('hold')).done).code, 0);

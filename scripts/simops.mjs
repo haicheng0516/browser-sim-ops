@@ -463,6 +463,8 @@ function cmdHold(o) {
   const reclaimed = reasons && recordReclaim(o, lease, reasons);
   if (reclaimed && (lease.owner !== o.owner || !(lease.started_helper || lease.start_pending))) lease = null;
   const { holder_pid, holder_started, held_at, ...base } = lease ?? newLease(o);
+  // A view this owner already had open (e.g. the console's workbench) is not part of the task: release gives it back.
+  if (lease?.started_helper && !lease.note) base.view_before = true;
   replaceLease(file, { ...base, note: o.note, work: o.work,
     ...(pid === null ? { held_at: new Date().toISOString() } : { holder_pid: pid, holder_started: started }) });
   out({ ok: true, udid: o.udid, owner: o.owner, note: o.note, work: o.work, reentered, ...(reclaimed && { reclaimed }) });
@@ -486,11 +488,16 @@ async function cmdRelease(o) {
     out({ ok: true, released: false, reason: lease ? 'task_mismatch' : 'no_lease' });
     return;
   }
+  const { note, work, holder_pid, holder_started, held_at, view_before, ...view } = lease;
+  if (view_before && lease.started_helper && alive(lease.helper_pid)) {
+    replaceLease(file, view);
+    out({ ok: true, released: true, helper: 'kept (view was open before the task)' });
+    return;
+  }
   let helper;
   try { helper = await endHelper(o, lease); }
   catch (e) {
     // The task ends, but the helper stays on record until its exit is proven: the device is not free yet.
-    const { note, work, holder_pid, holder_started, held_at, ...view } = lease;
     replaceLease(file, view);
     out({ ok: true, released: true, helper_error: e.message });
     return;
