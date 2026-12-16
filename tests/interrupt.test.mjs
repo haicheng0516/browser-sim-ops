@@ -516,11 +516,15 @@ test('shutdown device: hold, reenter, refuse conflicts, release and hand over wi
     const lease = leaseOf(f);
     assert.equal(lease.started_helper, false);
     assert.equal(lease.helper_pid, null);
-    assert.equal(lease.holder_pid, process.pid);
-    assert.equal(lease.holder_started, 'Thu Jan  1 00:00:00 2026');
+    // No --holder-pid: the calling shell may exit at once, so no process is recorded (idle time decides).
+    assert.equal('holder_pid' in lease, false);
+    assert.equal('holder_started' in lease, false);
+    assert.ok(Math.abs(Date.now() - Date.parse(lease.held_at)) < 60000);
     const again = await f.launch(taskArgs('hold', 't', 'XCTest', '--holder-pid', '99')).done;
     assert.equal(again.json().reentered, true);
-    assert.deepEqual(leaseOf(f), { ...lease, holder_pid: 99 });
+    const { held_at, ...rest } = lease;
+    const held = { ...rest, holder_pid: 99, holder_started: 'Thu Jan  1 00:00:00 2026' };
+    assert.deepEqual(leaseOf(f), held);
     for (const args of [['other'], ['t', 'install'], ['t', 'XCTest', '--work', '2']]) {
       const conflict = await f.launch(taskArgs('hold', ...args)).done;
       assert.equal(conflict.code, 4);
@@ -531,12 +535,13 @@ test('shutdown device: hold, reenter, refuse conflicts, release and hand over wi
       const release = await f.launch(taskArgs('release', ...args)).done;
       assert.equal(release.code, 0);
       assert.deepEqual(release.json(), { ok: true, released: false, reason: 'task_mismatch' });
-      assert.deepEqual(leaseOf(f), { ...lease, holder_pid: 99 });
+      assert.deepEqual(leaseOf(f), held);
     }
     assert.equal((await f.launch(taskArgs('release')).done).json().released, true);
     assert.equal(fs.existsSync(f.leaseFile), false);
     assert.equal((await f.launch(taskArgs('release')).done).json().reason, 'no_lease');
     assert.equal((await f.launch(taskArgs('hold', 'other')).done).code, 0);
+    assert.equal((await f.launch(taskArgs('hold')).done).err.trim(), 'SIM_BUSY ' + UDID, 'still held after the calling shell is gone');
     assert.equal((await f.launch(taskArgs('release', 'other')).done).json().released, true);
     assert.deepEqual(f.entries(), []);
   }));
@@ -554,7 +559,7 @@ test('hold and release restore a view lease; start and stop preserve a task on t
     for (const cmd of ['start', 'stop']) {
       const r = await f.launch([cmd, '--udid', UDID, '--owner', 't']).done;
       assert.equal(r.code, 0, r.out);
-      for (const k of ['acquired_at', 'note', 'work', 'holder_pid', 'holder_started'])
+      for (const k of ['acquired_at', 'note', 'work', 'held_at'])
         assert.equal(leaseOf(f)[k], task[k]);
     }
     assert.equal(leaseOf(f).started_helper, false);
