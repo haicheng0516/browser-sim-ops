@@ -136,7 +136,18 @@ function processIdentity(pid, udid, custom = process.env.SIMOPS_SERVE_SIM) {
   if (!command || command.startsWith('-') || /["'\\]/.test(command)) return 'unknown';
   if (custom && udid && command === path.resolve(custom) && argv.some(arg => arg.toUpperCase() === udid)) return 'serve-sim';
   if (/^(?:\/(?:\S*\/)?)?serve-sim(?:\.js)?$/.test(command)) return 'serve-sim';
+  if (orcaApps().some(app => runsOrcaCopy(args, app))) return 'serve-sim';
   return 'other';
+}
+/** Orca's bundled copy, matched by its full path (which may contain spaces): run by node, or by Orca's own
+ * executable acting as node. Any other program that merely names the path as data does not count. */
+function runsOrcaCopy(args, app) {
+  const script = orcaServeSim(app);
+  const at = args.indexOf(` ${script}`);
+  if (at < 1 || !['', ' '].includes(args.charAt(at + 1 + script.length))) return false;
+  const exe = args.slice(0, at);
+  return /^(?:\/(?:[^\s"'\\]*\/)?)?node(?:js)?$/.test(exe)
+    || (exe.startsWith(`${app}/Contents/`) && /^(?:MacOS|Frameworks\/Orca Helper[^/]*\.app\/Contents\/MacOS)\/Orca[^/-]*$/.test(exe.slice(app.length + 10)));
 }
 /** Process start time; with the PID it identifies one process instance. */
 const processStart = pid => (alive(pid) ? psField(pid, 'lstart') : null);
@@ -160,6 +171,33 @@ function trapSignals(onSecond) {
 
 // ---------- serve-sim discovery (reuse what is installed; never auto-download) ----------
 
+// Orca ships its own serve-sim. It is run in place, read only: never copied, changed or linked.
+// Only versions this tool has been used with are taken; a later 0.x may change the protocol.
+const ORCA_MIN = [0, 1, 47], ORCA_BELOW = [0, 2, 0];
+const SERVE_SIM_INSTALL = 'npm install --global serve-sim@0.1.48';
+function orcaApps() {
+  if (process.env.SIMOPS_ORCA_APP) return [path.resolve(process.env.SIMOPS_ORCA_APP)];
+  return ['/Applications/Orca.app', path.join(os.homedir(), 'Applications', 'Orca.app')];
+}
+function orcaServeSim(app) { return path.join(app, 'Contents', 'Resources', 'node_modules', 'serve-sim', 'dist', 'serve-sim.js'); }
+/** { source } when a suitable copy exists; otherwise { why } for each copy that was found but not used. */
+function orcaCopy() {
+  const why = [];
+  for (const app of orcaApps()) {
+    const script = orcaServeSim(app);
+    if (!fs.existsSync(script)) continue;
+    const version = String(readJson(path.join(path.dirname(script), '..', 'package.json'))?.version ?? '');
+    const v = /^\d+\.\d+\.\d+$/.test(version) ? version.split('.').map(Number) : null;
+    if (v && cmpVer(v, ORCA_MIN) >= 0 && cmpVer(v, ORCA_BELOW) < 0) return { source: { cmd: process.execPath, pre: [script], from: `orca@${version}` }, why };
+    why.push(`${script} is ${version || 'of unknown version'}, needs >=${ORCA_MIN.join('.')} <${ORCA_BELOW.join('.')}`);
+  }
+  return { source: null, why };
+}
+function missingServeSim() {
+  const { why } = orcaCopy();
+  return `serve-sim not found (looked at SIMOPS_SERVE_SIM, PATH, the npx cache and Orca.app)${why.length ? `; not used: ${why.join('; ')}` : ''}. Install it once: ${SERVE_SIM_INSTALL} (this tool never downloads it)`;
+}
+
 function findServeSim() {
   const env = process.env.SIMOPS_SERVE_SIM ? path.resolve(process.env.SIMOPS_SERVE_SIM) : null;
   if (env) return env.endsWith('.js') ? { cmd: process.execPath, pre: [env], from: 'SIMOPS_SERVE_SIM' } : { cmd: env, pre: [], from: 'SIMOPS_SERVE_SIM' };
@@ -177,12 +215,12 @@ function findServeSim() {
         best = { v, cmd: process.execPath, pre: [path.join(npx, d, 'node_modules', 'serve-sim', 'dist', 'serve-sim.js')], from: `npx-cache@${pkg.version}` };
     }
   } catch { /* no cache */ }
-  return best;
+  return best ?? orcaCopy().source;
 }
 function cmpVer(a, b) { for (let i = 0; i < 3; i++) if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) - (b[i] ?? 0); return 0; }
 function serveSim(args, opts = {}) {
   const s = opts.source ?? findServeSim();
-  if (!s) throw Object.assign(new Error('serve-sim not found. Install once (e.g. `npx --yes serve-sim@<version> --help`) or set SIMOPS_SERVE_SIM; this tool never downloads it.'), { exit: EXIT.failed });
+  if (!s) throw Object.assign(new Error(missingServeSim()), { exit: EXIT.failed });
   return spawnSync(s.cmd, [...s.pre, ...args], { encoding: 'utf8', timeout: opts.timeout ?? 60000, cwd: os.tmpdir() });
 }
 
@@ -359,7 +397,8 @@ async function cmdDoctor(o) {
     node_ok: Number(process.versions.node.split('.')[0]) >= 22,
     xcode: (() => { try { return execFileSync('xcodebuild', ['-version'], { encoding: 'utf8', timeout: 10000 }).split('\n')[0]; } catch { return null; } })(),
     booted: (() => { try { return bootedDevices(); } catch { return []; } })(),
-    serve_sim: ss ? { from: ss.from } : null,
+    serve_sim: ss ? { from: ss.from, path: path.resolve(ss.pre[0] ?? ss.cmd) } : null,
+    ...(ss ? {} : { serve_sim_missing: missingServeSim() }),
     state_dir: '$SIMOPS_STATE_DIR or $XDG_STATE_HOME/browser-sim-ops',
   };
   if (o.udid) {
@@ -489,7 +528,9 @@ async function cmdStart(o) {
       throw new Error('owned PID is still alive but helper identity changed or metadata is missing; lease retained');
     if (!h) {
       const source = findServeSim();
-      helperCommand = source ? path.resolve(source.pre[0] ?? source.cmd) : null;
+      // Nothing was launched, so no unfinished start may be left on the lease.
+      if (!source) throw Object.assign(new Error(missingServeSim()), { exit: EXIT.failed });
+      helperCommand = path.resolve(source.pre[0] ?? source.cmd);
       attempted = true;
       replaceLease(lf, { ...lease, start_pending: true, helper_command: helperCommand });
       const r = serveSim(['--detach', '-q', o.udid], { source });

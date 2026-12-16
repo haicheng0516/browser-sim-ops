@@ -67,7 +67,7 @@ $browser-sim-ops 帮我操作当前测试页面，完成后检查结果。
 <details>
 <summary>操作 iOS 模拟器：依赖安装与命令说明</summary>
 
-先检查电脑是否已有 serve-sim。没有时可安装本适配参考的版本：
+先跑下面的 `doctor`，`serve_sim` 会写明找到的是哪一份。装了 Orca 的电脑不用另装：没有别的 serve-sim 时自动用 Orca.app 自带的那份（0.1.47 起、0.2.0 以下）。报 `serve_sim_missing` 时再安装本适配参考的版本：
 
 ```sh
 npm install --global serve-sim@0.1.48
@@ -180,7 +180,7 @@ Skill 只提供操作方法。先确认客户端已经连接浏览器工具，�
 
 若本仓库已链接到旧的 `~/.codex/skills`（或 `$CODEX_HOME/skills`），安装器会沿用，避免重复安装。自定义位置可用 `CODEX_SKILLS_DIR`；Claude 配置根目录可用 `CLAUDE_CONFIG_DIR`。
 
-模拟器工具可用 `SIMOPS_SERVE_SIM` 指定，请使用**绝对路径**；自定义包装命令启动 helper 时须带上设备 UDID 参数，否则脚本无法识别它。路径仅匹配可执行位置或 Node、Python、sh/bash/zsh 紧随其后的脚本位置，UDID 须为完整参数；其他格式、解释器选项或路径引号不猜测；启动时将命令路径记入 lease，后续停止不依赖同一环境变量。无法核对存活进程身份或已记录的启动时间时保留 lease，旧 lease 同样保守处理。脚本也会查找 PATH 和已有 npx 缓存，不自动下载。
+模拟器工具可用 `SIMOPS_SERVE_SIM` 指定，请使用**绝对路径**；自定义包装命令启动 helper 时须带上设备 UDID 参数，否则脚本无法识别它。路径仅匹配可执行位置或 Node、Python、sh/bash/zsh 紧随其后的脚本位置，UDID 须为完整参数；其他格式、解释器选项或路径引号不猜测；启动时将命令路径记入 lease，后续停止不依赖同一环境变量。无法核对存活进程身份或已记录的启动时间时保留 lease，旧 lease 同样保守处理。没指定时依次查找 PATH、已有 npx 缓存、Orca.app 自带的那份（`/Applications` 或 `~/Applications`，装在别处用 `SIMOPS_ORCA_APP` 指定 `Orca.app` 的绝对路径），不自动下载；Orca 的文件只读使用，不改、不复制。
 
 运行状态默认保存在 `~/.local/state/browser-sim-ops`，可通过 `SIMOPS_STATE_DIR` 或 `XDG_STATE_HOME` 调整。日志包含设备编号、任务名称和耗时；界面摘要、截图或操作计划还可能含个人资料，请勿直接公开。
 
