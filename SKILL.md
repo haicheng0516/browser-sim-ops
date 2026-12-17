@@ -62,6 +62,7 @@ node "$S" hold    --udid <UDID> --owner <任务名> --note <说明> [--work <作
 node "$S" release --udid <UDID> --owner <任务名> --note <说明> [--work <作业号>]   # 归还，连自己启动的 helper 一起关
 node "$S" ax      --udid <UDID> [--limit N]             # 读一次界面：类型|label|id=..|x,y,w,h
 node "$S" check   --plan plan.json                      # 离线校验计划，不碰设备
+node "$S" guard   --udid <UDID> --owner <任务名> [--require-lease yes]   # 给脚本用：持设备锁到 stdin 关闭
 node "$S" run     --udid <UDID> --owner <任务名> --plan plan.json|- [--screenshot out.png] [--pause-file F]
 node "$S" stop    --udid <UDID> --owner <任务名>        # 只关自己启动的 helper，有任务登记就留着
 node "$S" unlock  --udid <UDID> --owner <任务名>        # 命令被强杀留下锁、持锁进程已不在时才移除
@@ -70,6 +71,8 @@ node "$S" pause|resume --udid <UDID>
 
 - 只装包或跑 XCTest 用 `hold` 登记（关机也可），直接照上面的命令写就行：不给 `--holder-pid` 时按空闲算，30 分钟没动静才会被别人收回。活儿超过 30 分钟，中途用相同三项再 `hold` 一次重新计时；有常驻进程（如调度程序）才给 `--holder-pid`，它在就一直占着，它退出登记即可收回。
 - 同 owner+note+work 可重入；换任务先 `release` 上一个。`release` 用相同三项，不匹配时退出 0、`released:false`。
+- 派发来的调用带着 `FY_SIM_OWNER`、`FY_SIM_NOTE`、`FY_SIM_WORK`（或 `FY_TASK_CONTEXT`）时，`start/run/stop/guard` 会在锁内跟登记核对：登记没了、换了任务或占用进程已退出就拒绝，不补建、不收回；别清掉这些变量绕过。登记里有的 note、work 一个都不能漏传，占用进程退出了也一样；旧任务也不能再 `hold` 顶上。共用名“锋远总控”没说明任务时，`run` 拒绝，`start` 只看已有画面，`stop` 留着画面。
+- `guard` 用来包住 `simctl` 装包、启动、清理等动作：stdout 出现一行 `{"ok":true,…}` 才动手，做完关掉它的 stdin 并等它退出。没有这行就不做，也不收尾。期间同一台的其他 `simops` 命令会得到 `SIM_BUSY`，别在里面调。它不建登记、不启动设备。
 - 被占用：退出 4，JSON `state:"SIM_BUSY"`（登记冲突带 `holder.owner`、`holder.note`），stderr `SIM_BUSY <UDID>`。不抢占、不问人：有总控时写一行 `SIM_BUSY <UDID>` 停下，由总控等空出后重试；单独用时自己等，最多 30 分钟，还占着就写明占用方停下。
 - 无主的旧登记由 `hold/start/run` 自动收回（记入 `runs.jsonl`）；空闲窗口 `SIMOPS_RECLAIM_IDLE_MIN`，默认 30 分钟。
 - 启动没走完的登记（`start_pending`）：查实没有 helper 在跑（登记的 PID 和 serve-sim 状态文件里的 PID 都已退出或不是 serve-sim），该占用方的命令锁也没有活着的持有者，就按无主收回或由原占用方 `stop`/`start` 清掉，记入 `runs.jsonl`；查不实的照旧不收。
