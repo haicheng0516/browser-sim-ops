@@ -7,6 +7,7 @@
 //   simops.mjs start   --udid U --owner NAME
 //   simops.mjs hold    --udid U --owner NAME --note N [--work W] [--holder-pid PID]
 //   simops.mjs release --udid U --owner NAME --note N [--work W]   (also stops the helper this owner started)
+//   simops.mjs guard   --udid U --owner NAME [--require-lease yes]   (holds the device lock until stdin EOF; see cmdGuard)
 //   simops.mjs ax      --udid U [--limit N]
 //   simops.mjs check   --plan FILE|- [--udid U]        (offline plan format check; no device, lease or lock)
 //   simops.mjs run     --udid U --owner NAME --plan FILE|- [--screenshot OUT.png] [--pause-file F]
@@ -19,6 +20,8 @@
 //
 // hold/start/run reclaim conflicting leases only when provably abandoned
 // (see reclaimReasons); SIMOPS_RECLAIM_IDLE_MIN sets the idle window (default 30).
+// start/run/stop/guard also check FY_SIM_OWNER, FY_SIM_NOTE, FY_SIM_WORK and FY_TASK_CONTEXT
+// against the lease when the caller was dispatched with them (see checkTask).
 // hold without --holder-pid is judged by that idle window alone; hold again with
 // the same owner/note/work to restart it during a longer job.
 
@@ -41,6 +44,7 @@ function parseArgs(argv) {
   const options = ['udid', 'owner', 'plan', 'screenshot', 'pause-file', 'limit'];
   if (cmd === 'hold' || cmd === 'release') options.push('note', 'work');
   if (cmd === 'hold') options.push('holder-pid');
+  if (cmd === 'guard') options.push('require-lease');
   for (let i = 0; i < rest.length; i++) {
     const k = rest[i];
     if (!k.startsWith('--')) throw usage(`unexpected argument ${k}`);
@@ -53,7 +57,7 @@ function parseArgs(argv) {
   return o;
 }
 function usage(msg) { return Object.assign(new Error(msg), { exit: EXIT.usage }); }
-function out(obj) { process.stdout.write(JSON.stringify(obj, null, ['hold', 'release'].includes(process.argv[2]) ? 0 : 2) + '\n'); }
+function out(obj) { process.stdout.write(JSON.stringify(obj, null, ['hold', 'release', 'guard'].includes(process.argv[2]) ? 0 : 2) + '\n'); }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const need = (o, ...keys) => keys.forEach(k => { if (!o[k] || o[k] === true) throw usage(`--${k} is required`); });
 
@@ -446,6 +450,73 @@ function taskMatches(lease, o) {
   return lease.owner === o.owner && lease.note === o.note && (lease.work ?? '') === o.work;
 }
 
+// Several tasks may share one owner name, so the owner alone does not say whose device this is.
+// A dispatcher passes the rest in the environment; only what was passed is compared.
+const given = key => process.env[key] !== undefined;
+const dispatched = () => !!process.env.FY_SIM_WORK || given('FY_TASK_CONTEXT');
+const sessionOwner = owner => owner.startsWith('fy-'); // unique per session, so the name alone identifies it
+
+/** Why the recorded holder process is not (provably) the one that took this lease; null when it is. */
+function holderProblem(lease) {
+  const pid = lease.holder_pid;
+  if (pid === undefined || pid === null) return process.env.FY_SIM_WORK ? 'the lease records no holder process' : null;
+  if (!alive(pid)) return `holder pid ${pid} has exited or is invalid`;
+  const now = processStart(pid);
+  if (!now || !lease.holder_started) return `the start time of holder pid ${pid} cannot be compared`;
+  return now === lease.holder_started ? null : `holder pid ${pid} is now another process`;
+}
+
+/** Call under the device lock, before any change. Refuses a caller whose task is not the one on the lease.
+ * A lease of another owner is left to each command's own rule (reclaim or refuse), except for dispatched callers. */
+function checkTask(o, lease) {
+  const guard = o._ === 'guard', strict = dispatched() || (guard && (sessionOwner(o.owner) || o['require-lease'] === 'yes'));
+  const refuse = why => Object.assign(new Error(`${why}; nothing was changed`), { exit: EXIT.busy, ...(lease ? { busy: true, holder: lease } : {}) });
+  if ((dispatched() || guard) && process.env.FY_SIM_OWNER && process.env.FY_SIM_OWNER !== o.owner)
+    throw usage(`--owner "${o.owner}" differs from FY_SIM_OWNER "${process.env.FY_SIM_OWNER}"`);
+  if (!lease) {
+    if (strict && o._ !== 'stop') throw refuse('no lease for this task on this device; it was released or never registered (hold registers it)');
+    return;
+  }
+  if (lease.owner !== o.owner) {
+    if (strict || guard) throw refuse(`device leased by "${lease.owner}"`);
+    return;
+  }
+  if (strict && String(lease.udid).toUpperCase() !== o.udid) throw refuse('the lease does not name this device');
+  for (const [key, field] of [['FY_SIM_NOTE', 'note'], ['FY_SIM_WORK', 'work']])
+    if (given(key) && process.env[key] !== (lease[field] ?? '')) throw refuse(`device leased by another task of "${lease.owner}" (${field} "${lease[field] ?? ''}", this call has ${key} "${process.env[key]}")`);
+  // A finished task may still stop its own view after its holder exited; it may not act on the device.
+  const problem = strict && o._ !== 'stop' ? holderProblem(lease) : null;
+  if (problem) throw refuse(problem);
+}
+/** A shared owner name on somebody's task, and the caller did not say which task it is. */
+const undeclared = (o, lease) => !!lease?.note && !sessionOwner(o.owner) && !given('FY_SIM_NOTE') && !given('FY_SIM_WORK');
+/** The same, while that task's recorded process is still running it. */
+const othersRunningTask = (o, lease) => undeclared(o, lease) && !!lease.work && Number.isInteger(lease.holder_pid) && !holderProblem(lease);
+const undeclaredError = (o, lease) => Object.assign(new Error(`this device is held for task "${lease.note}"${lease.work ? ` (work "${lease.work}")` : ''} of "${o.owner}"; if that is this task, set FY_SIM_NOTE${lease.work ? ' and FY_SIM_WORK' : ''} to the same values`),
+  { exit: EXIT.busy, busy: true, holder: lease });
+
+/** Hold the device lock for an outside caller (install, boot, cleanup): identity is checked under the lock, one
+ * JSON line says ok, and the lock stays until stdin ends. It never creates or changes a lease and starts nothing. */
+async function cmdGuard(o) {
+  const file = leaseFile(o.udid), lease = readJson(file);
+  if (!lease && fs.existsSync(file)) throw Object.assign(new Error('lease file is unreadable or invalid; inspect it before proceeding'), { exit: EXIT.busy });
+  checkTask(o, lease);
+  if (undeclared(o, lease)) throw undeclaredError(o, lease);
+  process.stdout.on('error', () => {}); // the caller is gone: stdin ends too, and the lock must still be released
+  const hup = () => process.emit('SIGTERM');
+  process.on('SIGHUP', hup);
+  try {
+    await new Promise(resolve => {
+      interrupt.waiters.add(resolve);
+      for (const event of ['end', 'close', 'error']) process.stdin.once(event, resolve);
+      process.stdin.resume();
+      out({ ok: true, udid: o.udid, owner: o.owner, lease: !!lease });
+      if (interrupt.hit) resolve();
+    });
+  } finally { process.off('SIGHUP', hup); process.stdin.destroy(); }
+  if (interrupt.hit) process.exitCode = EXIT.failed;
+}
+
 function cmdHold(o) {
   const file = leaseFile(o.udid);
   let lease = readJson(file);
@@ -512,6 +583,7 @@ async function cmdStart(o) {
   const busy = l => Object.assign(new Error(`device leased by "${l.owner}" since ${l.acquired_at}; ask that owner to stop, do not take over`), { exit: EXIT.busy, busy: true, holder: l });
   let lease = readJson(lf), created = false, reclaimed = null;
   if (!lease && fs.existsSync(lf)) throw new Error('lease file is unreadable or invalid; inspect it before proceeding');
+  checkTask(o, lease);
   const reasons = lease && lease.owner !== o.owner ? reclaimReasons(o, lease) : null;
   if (!bootedDevices().some(d => d.udid === o.udid)) throw Object.assign(new Error(`simulator ${o.udid} is not booted`), { exit: EXIT.failed });
   if (reasons) { reclaimed = recordReclaim(o, lease, reasons); lease = null; }
@@ -641,6 +713,8 @@ async function cmdRun(o, plan) {
   const lf = leaseFile(o.udid);
   const lease = readJson(lf);
   if (!lease) throw Object.assign(new Error(fs.existsSync(lf) ? 'lease file is unreadable or invalid; inspect it before proceeding' : 'no lease for this device; run start first'), { exit: EXIT.busy });
+  checkTask(o, lease);
+  if (lease.owner === o.owner && othersRunningTask(o, lease)) throw undeclaredError(o, lease);
   let reclaimed = null;
   if (lease.owner !== o.owner) {
     reclaimed = recordReclaim(o, lease, reclaimReasons(o, lease));
@@ -691,6 +765,10 @@ async function cmdStop(o) {
     out({ status: 'ok', note: 'no lease held; nothing released' }); return;
   }
   if (lease.owner !== o.owner) throw Object.assign(new Error(`lease belongs to "${lease.owner}"; not releasing`), { exit: EXIT.busy });
+  checkTask(o, lease);
+  if (othersRunningTask(o, lease)) {
+    out({ status: 'ok', helper: 'kept (a running task is using it)', lease: 'task retained' }); return;
+  }
   const helper = await endHelper(o, lease);
   const res = { status: 'ok', helper };
   if (lease.note) {
@@ -714,7 +792,7 @@ function cmdUnlock(o) {
   out(unlockStale(stateDir(), o.udid, o.owner, { alive, startOf: processStart, clock: START_CLOCK }));
 }
 
-const table = { doctor: cmdDoctor, check: cmdCheck, start: cmdStart, hold: cmdHold, release: cmdRelease, ax: cmdAx, run: cmdRun, stop: cmdStop, unlock: cmdUnlock, pause: x => cmdPause(x, true), resume: x => cmdPause(x, false) };
+const table = { doctor: cmdDoctor, check: cmdCheck, start: cmdStart, hold: cmdHold, release: cmdRelease, ax: cmdAx, run: cmdRun, stop: cmdStop, guard: cmdGuard, unlock: cmdUnlock, pause: x => cmdPause(x, true), resume: x => cmdPause(x, false) };
 let untrap = null, releaseLock = null;
 try {
   if (o.err) throw o.err;
@@ -723,9 +801,10 @@ try {
     if (!o.note?.trim()) throw usage('--note must be non-empty');
     o.work ??= '';
   }
+  if (o['require-lease'] !== undefined && o['require-lease'] !== 'yes') throw usage('--require-lease only accepts yes');
   const fn = table[o._];
   if (!fn) throw usage(`usage: simops.mjs <${Object.keys(table).join('|')}> [--udid U] [--owner NAME] [--plan FILE|-]`);
-  if (['start', 'run', 'stop', 'hold', 'release'].includes(o._)) {
+  if (['start', 'run', 'stop', 'hold', 'release', 'guard'].includes(o._)) {
     need(o, 'udid', 'owner');
     const plan = o._ === 'run' ? preparePlan(o) : null;
     untrap = trapSignals(() => {
