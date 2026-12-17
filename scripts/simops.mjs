@@ -451,9 +451,11 @@ function taskMatches(lease, o) {
 }
 
 // Several tasks may share one owner name, so the owner alone does not say whose device this is.
-// A dispatcher passes the rest in the environment; only what was passed is compared.
+// A dispatcher passes the rest in the environment. The console's own name is shared by all its tasks.
+const SHARED_OWNER = '锋远总控';
 const given = key => process.env[key] !== undefined;
 const dispatched = () => !!process.env.FY_SIM_WORK || given('FY_TASK_CONTEXT');
+const declares = () => given('FY_SIM_NOTE') || given('FY_SIM_WORK');
 const sessionOwner = owner => owner.startsWith('fy-'); // unique per session, so the name alone identifies it
 
 /** Why the recorded holder process is not (provably) the one that took this lease; null when it is. */
@@ -467,7 +469,8 @@ function holderProblem(lease) {
 }
 
 /** Call under the device lock, before any change. Refuses a caller whose task is not the one on the lease.
- * A lease of another owner is left to each command's own rule (reclaim or refuse), except for dispatched callers. */
+ * A lease of another owner is left to each command's own rule (reclaim or refuse), except for dispatched callers.
+ * An exited holder never makes a lease weaker here: only release (all fields) or a new hold moves the device on. */
 function checkTask(o, lease) {
   const guard = o._ === 'guard', strict = dispatched() || (guard && (sessionOwner(o.owner) || o['require-lease'] === 'yes'));
   const refuse = why => Object.assign(new Error(`${why}; nothing was changed`), { exit: EXIT.busy, ...(lease ? { busy: true, holder: lease } : {}) });
@@ -481,18 +484,19 @@ function checkTask(o, lease) {
     if (strict || guard) throw refuse(`device leased by "${lease.owner}"`);
     return;
   }
-  if (strict && String(lease.udid).toUpperCase() !== o.udid) throw refuse('the lease does not name this device');
-  for (const [key, field] of [['FY_SIM_NOTE', 'note'], ['FY_SIM_WORK', 'work']])
-    if (given(key) && process.env[key] !== (lease[field] ?? '')) throw refuse(`device leased by another task of "${lease.owner}" (${field} "${lease[field] ?? ''}", this call has ${key} "${process.env[key]}")`);
-  // A finished task may still stop its own view after its holder exited; it may not act on the device.
-  const problem = strict && o._ !== 'stop' ? holderProblem(lease) : null;
+  if ((strict || guard) && String(lease.udid).toUpperCase() !== o.udid) throw refuse('the lease does not name this device');
+  const whole = dispatched() || declares() || (guard && !sessionOwner(o.owner)); // every field on the lease must be passed
+  for (const [key, field] of [['FY_SIM_NOTE', 'note'], ['FY_SIM_WORK', 'work']]) {
+    const held = lease[field] ?? '';
+    if (given(key) ? process.env[key] !== held : whole && held)
+      throw refuse(`device leased by another task of "${lease.owner}" (${field} "${held}", this call has ${given(key) ? `${key} "${process.env[key]}"` : `no ${key}`}); if it is this task, pass the same FY_SIM_NOTE and FY_SIM_WORK`);
+  }
+  const problem = strict ? holderProblem(lease) : null;
   if (problem) throw refuse(problem);
 }
-/** A shared owner name on somebody's task, and the caller did not say which task it is. */
-const undeclared = (o, lease) => !!lease?.note && !sessionOwner(o.owner) && !given('FY_SIM_NOTE') && !given('FY_SIM_WORK');
-/** The same, while that task's recorded process is still running it. */
-const othersRunningTask = (o, lease) => undeclared(o, lease) && !!lease.work && Number.isInteger(lease.holder_pid) && !holderProblem(lease);
-const undeclaredError = (o, lease) => Object.assign(new Error(`this device is held for task "${lease.note}"${lease.work ? ` (work "${lease.work}")` : ''} of "${o.owner}"; if that is this task, set FY_SIM_NOTE${lease.work ? ' and FY_SIM_WORK' : ''} to the same values`),
+/** The shared console name on a task's lease, from a caller that did not say which task it is (the console's workbench does this). */
+const undeclared = (o, lease) => o.owner === SHARED_OWNER && lease?.owner === o.owner && !!(lease.note || lease.work) && !dispatched() && !declares();
+const undeclaredError = (o, lease) => Object.assign(new Error(`this device is held for task "${lease.note ?? ''}"${lease.work ? ` (work "${lease.work}")` : ''} of "${o.owner}"; if that is this task, pass the same FY_SIM_NOTE and FY_SIM_WORK; nothing was changed`),
   { exit: EXIT.busy, busy: true, holder: lease });
 
 /** Hold the device lock for an outside caller (install, boot, cleanup): identity is checked under the lock, one
@@ -501,7 +505,6 @@ async function cmdGuard(o) {
   const file = leaseFile(o.udid), lease = readJson(file);
   if (!lease && fs.existsSync(file)) throw Object.assign(new Error('lease file is unreadable or invalid; inspect it before proceeding'), { exit: EXIT.busy });
   checkTask(o, lease);
-  if (undeclared(o, lease)) throw undeclaredError(o, lease);
   process.stdout.on('error', () => {}); // the caller is gone: stdin ends too, and the lock must still be released
   const hup = () => process.emit('SIGTERM');
   process.on('SIGHUP', hup);
@@ -528,6 +531,10 @@ function cmdHold(o) {
     throw usage('--holder-pid must be a process ID greater than 1');
   const reentered = !!lease && taskMatches(lease, o);
   const conflict = lease && !reentered && (lease.owner !== o.owner || lease.note);
+  // A dispatched process is registered by its dispatcher. It may re-enter its own task, not put itself on a device that has moved on.
+  if (!reentered && (process.env.FY_SIM_WORK || (conflict && lease.owner === o.owner && dispatched())))
+    throw Object.assign(new Error(`${lease ? `device leased by another task of "${lease.owner}"` : 'this task no longer has a lease on this device'}; a dispatched call cannot register or replace it`),
+      { exit: EXIT.busy, ...(lease ? { busy: true, holder: lease } : {}) });
   const reasons = conflict ? reclaimReasons(o, lease) : null;
   const started = pid === null ? null : processStart(pid);
   if (pid !== null && !started) throw new Error(`cannot establish start time of holder pid ${pid}; task lease unchanged`);
@@ -584,6 +591,13 @@ async function cmdStart(o) {
   let lease = readJson(lf), created = false, reclaimed = null;
   if (!lease && fs.existsSync(lf)) throw new Error('lease file is unreadable or invalid; inspect it before proceeding');
   checkTask(o, lease);
+  if (undeclared(o, lease)) {
+    // Only look at the view the task already has: no new helper, no lease or device change.
+    const view = await helperFor(o.udid, lease.helper_command);
+    if (!view) throw undeclaredError(o, lease);
+    out({ status: 'ok', view_only: true, reused_helper: true, started_helper: false, helper_pid: view.pid, url: view.url });
+    return;
+  }
   const reasons = lease && lease.owner !== o.owner ? reclaimReasons(o, lease) : null;
   if (!bootedDevices().some(d => d.udid === o.udid)) throw Object.assign(new Error(`simulator ${o.udid} is not booted`), { exit: EXIT.failed });
   if (reasons) { reclaimed = recordReclaim(o, lease, reasons); lease = null; }
@@ -714,7 +728,7 @@ async function cmdRun(o, plan) {
   const lease = readJson(lf);
   if (!lease) throw Object.assign(new Error(fs.existsSync(lf) ? 'lease file is unreadable or invalid; inspect it before proceeding' : 'no lease for this device; run start first'), { exit: EXIT.busy });
   checkTask(o, lease);
-  if (lease.owner === o.owner && othersRunningTask(o, lease)) throw undeclaredError(o, lease);
+  if (undeclared(o, lease)) throw undeclaredError(o, lease);
   let reclaimed = null;
   if (lease.owner !== o.owner) {
     reclaimed = recordReclaim(o, lease, reclaimReasons(o, lease));
@@ -766,8 +780,8 @@ async function cmdStop(o) {
   }
   if (lease.owner !== o.owner) throw Object.assign(new Error(`lease belongs to "${lease.owner}"; not releasing`), { exit: EXIT.busy });
   checkTask(o, lease);
-  if (othersRunningTask(o, lease)) {
-    out({ status: 'ok', helper: 'kept (a running task is using it)', lease: 'task retained' }); return;
+  if (undeclared(o, lease)) {
+    out({ status: 'ok', helper: 'kept (it belongs to the task on this device)', lease: 'task retained' }); return;
   }
   const helper = await endHelper(o, lease);
   const res = { status: 'ok', helper };

@@ -613,6 +613,17 @@ test('start and stop preserve a task on that view', () => withFixture({
   assert.equal(fs.existsSync(f.leaseFile), false);
 }));
 
+test('start by the shared console name only looks at the view of a running task', () => withFixture({
+  lease: { udid: UDID, owner: '锋远总控', note: 'selftest', work: 'B', started_helper: true, helper_pid: 4242, acquired_at: 'original' }, cfg: { booted: true },
+}, async f => {
+  const before = fs.readFileSync(f.leaseFile, 'utf8');
+  const r = await f.launch(['start', '--udid', UDID, '--owner', '锋远总控']).done;
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.json().view_only, true);
+  assert.equal(fs.readFileSync(f.leaseFile, 'utf8'), before);
+  assert.equal(f.entries().some(e => e.signal || e.xcrun || e.spawnSync), false);
+}));
+
 test('hold rejects an empty note, invalid pid or unreadable holder start before altering a lease', () =>
   withFixture({ cfg: { psFails: true } }, async f => {
     const before = leaseOf(f);

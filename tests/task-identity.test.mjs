@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('../scripts/simops.mjs', import.meta.url));
 const UDID = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE';
-const CONSOLE = 'console';
+const CONSOLE = '锋远总控'; // the name every console task shares
 const started = execFileSync('ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', LANG: 'C', TZ: 'UTC0' } }).trim();
 const TASK = { udid: UDID, owner: CONSOLE, note: 'selftest', work: 'B', holder_pid: process.pid, holder_started: started, started_helper: false, helper_pid: null, acquired_at: 'x' };
 const ENV = { FY_SIM_OWNER: CONSOLE, FY_SIM_NOTE: 'selftest', FY_SIM_WORK: 'B' };
@@ -61,7 +61,8 @@ test('a handed-over task of the same owner can neither act nor clean up', () => 
   { ...TASK, started_helper: true, helper_pid: process.pid }, f => {
     const before = f.raw();
     for (const cmd of ['start', 'run', 'stop', 'guard'])
-      for (const env of [{ ...ENV, FY_SIM_WORK: 'A' }, { ...ENV, FY_SIM_NOTE: 'other' }]) {
+      for (const env of [{ ...ENV, FY_SIM_WORK: 'A' }, { ...ENV, FY_SIM_NOTE: 'other' }, { FY_SIM_OWNER: CONSOLE, FY_SIM_NOTE: 'selftest' },
+        { FY_SIM_OWNER: CONSOLE, FY_SIM_WORK: 'B' }, { FY_TASK_CONTEXT: '' }, { FY_TASK_CONTEXT: '', FY_SIM_NOTE: 'selftest' }]) {
         refused(f.run(cmd, CONSOLE, env), /another task/);
         assert.equal(f.raw(), before);
         assert.equal(fs.existsSync(f.lock), false);
@@ -95,20 +96,51 @@ test('the recorded holder must still be the same process for a dispatched work',
   for (const [change, why] of [[{ holder_started: 'Thu Jan  1 00:00:00 1970' }, /another process/], [{ holder_pid: 2147483646 }, /exited/],
     [{ holder_pid: undefined }, /no holder process/], [{ holder_started: undefined }, /cannot be compared/], [{ udid: undefined }, /does not name/]]) {
     f.write({ ...TASK, ...change });
-    for (const cmd of ['start', 'run', 'guard']) refused(f.run(cmd, CONSOLE, ENV), why);
+    const before = f.raw();
+    for (const cmd of ['start', 'run', 'stop', 'guard']) refused(f.run(cmd, CONSOLE, ENV), why);
+    assert.equal(f.raw(), before);
   }
-  f.write({ ...TASK, holder_pid: 2147483646 });
-  assert.equal(f.run('stop', CONSOLE, ENV).json.lease, 'task retained', 'its own task may still close its view');
 }));
 
-test('a shared owner name without a task cannot drive or close a running task', () => isolated(
-  { ...TASK, started_helper: true, helper_pid: process.pid }, f => {
+test('the shared name without a task cannot drive, start or close a task, whether or not its process is alive', () => isolated(TASK, f => {
+  for (const change of [{}, { holder_pid: 2147483646 }, { holder_pid: undefined, holder_started: undefined, held_at: 'x' }, { work: '' }]) {
+    f.write({ ...TASK, started_helper: true, helper_pid: process.pid, ...change });
     const before = f.raw();
-    refused(f.run('run', CONSOLE), /FY_SIM_NOTE/);
-    refused(f.run('guard', CONSOLE), /FY_SIM_NOTE/);
+    for (const cmd of ['start', 'run', 'guard']) refused(f.run(cmd, CONSOLE), /FY_SIM_NOTE/);
     assert.match(f.run('stop', CONSOLE).json.helper, /^kept/);
     assert.equal(f.raw(), before);
+  }
+  // The console then gives it back with all three fields.
+  f.write({ ...TASK, holder_pid: 2147483646 });
+  assert.equal(f.run('release', CONSOLE, {}, '--note', 'selftest', '--work', 'B').json.released, true);
+}));
+
+test('an old dispatched task cannot register itself again; its dispatcher can hand over', () => isolated(
+  { ...TASK, holder_pid: 2147483646 }, f => {
+    const before = f.raw(), old = { ...ENV, FY_SIM_WORK: 'A' };
+    const hold = (env, work) => f.run('hold', CONSOLE, env, '--note', 'selftest', '--work', work, '--holder-pid', String(process.pid));
+    refused(hold(old, 'A'), /another task/);
+    refused(hold({ FY_TASK_CONTEXT: '' }, 'A'), /another task/);
+    assert.equal(f.raw(), before);
+    assert.equal(hold(ENV, 'B').json.reentered, true);
+    fs.rmSync(f.file);
+    assert.equal(hold(old, 'A').code, 4);
+    assert.equal(f.raw(), null);
+    assert.equal(hold({}, 'C').code, 0);
   }));
+
+test('guard checks the device named on the lease, also for an independent caller', () => isolated(null, f => {
+  for (const udid of [undefined, '11111111-2222-3333-4444-555555555555']) {
+    f.write({ udid, owner: 'solo' });
+    refused(f.run('guard', 'solo'), /does not name/);
+  }
+  f.write({ udid: UDID, owner: 'solo', note: 'n', work: 'w' });
+  refused(f.run('guard', 'solo', { FY_SIM_NOTE: 'n' }), /no FY_SIM_WORK/);
+  refused(f.run('guard', 'solo', { FY_SIM_NOTE: 'n', FY_SIM_WORK: 'w' }), /no holder process/);
+  f.write({ udid: UDID, owner: 'solo', note: 'n' });
+  assert.equal(f.run('guard', 'solo', { FY_SIM_NOTE: 'n' }).json.ok, true);
+  for (const cmd of ['start', 'run']) assert.equal(f.run(cmd, 'solo').code, 1, 'own name, own hold: identity passes, no device here');
+}));
 
 test('independent and fy- session calls keep working', () => isolated(null, f => {
   assert.deepEqual(f.run('guard', 'solo').json, { ok: true, udid: UDID, owner: 'solo', lease: false });
