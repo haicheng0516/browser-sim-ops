@@ -2,6 +2,7 @@
 set -eu
 # Install with git config --local core.hooksPath .githooks in an isolated clone.
 # In a shared worktree use git -c core.hooksPath=.githooks commit instead.
+# Self-check: python3 tools/check_skill_architecture.py --hook-check
 script=$(git show :tools/check_skill_architecture.py)
 test -n "$script"
 exec python3 -I -B -c "$script" --staged

@@ -9,5 +9,14 @@
     "references/*.md"
   ],
   "contracts": {},
-  "outside": []
+  "outside": [
+    "README.md",
+    "THIRD_PARTY.md",
+    "docs/benchmark.md",
+    "docs/observation-0.2.md",
+    "docs/review.md"
+  ],
+  "scope": [
+    "*.md"
+  ]
 }
