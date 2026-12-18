@@ -41,7 +41,7 @@ description: 浏览器与 iOS 模拟器的通用操作方法：工具选择、�
 
 ## 3. 模拟器（速查，细则按需读）
 
-- serve-sim 预览页的 DOM 不是 App DOM；App 原生控件和 WebView 用 `simops` 按 id/label，不在无障碍树里才截图+坐标。
+- 3.1 三类界面：serve-sim 预览页的 DOM 不是 App DOM，不能用它点 App；App 原生控件和 WebView 用 `simops` 按 id/label，WebView 不在无障碍树里才截图+坐标。
 - 参数用 `node "$S" --help`、`node "$S" <命令> --help` 查，不凭记忆写。
 - 流程：`hold`/`start` 登记 → `ax` 读一次 → 写 1–20 步计划 → `check` → `run` → 收尾 `release`（hold 过）或 `stop`（只 start 过）。
 - `SIM_BUSY`（退出 4）不抢占；`unknown`（退出 3）只核验不重发；`paused`（退出 5）只有用户要求才 `resume`。
