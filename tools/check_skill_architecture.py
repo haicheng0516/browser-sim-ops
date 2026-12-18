@@ -91,7 +91,8 @@ def check(staged):
                 if not target or re.match(r"^[a-z]+:", target):
                     continue
                 dest = posixpath.normpath(posixpath.join(parent, target)).lstrip("/")
-                if dest not in names or (not staged and not Path(dest).exists()):
+                exists = dest in names or any(name.startswith(dest + "/") for name in names)
+                if not exists or (not staged and not Path(dest).exists()):
                     errors.append(f"{p}:{n} 断链 {dest}")
                 targets.add(dest)
             # Older stage cards name files in plain text or inline code.
