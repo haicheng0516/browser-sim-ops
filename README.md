@@ -96,7 +96,7 @@ node scripts/simops.mjs doctor
 | `stop` | 只停止自己启动的连接（发信号前核对进程身份）；没有 `hold` 登记时一并释放占用 |
 | `unlock` | 命令被强杀留下锁时，由同一 owner 在确认原进程已退出后移除 |
 
-脚本必须指定目标设备的 UDID（设备编号），避免操作错设备。详细参数和计划示例见 [SKILL.md](SKILL.md)。
+脚本必须指定目标设备的 UDID（设备编号），避免操作错设备。参数用 `node scripts/simops.mjs <命令> --help` 查；计划示例见 [references/sim-plan.md](references/sim-plan.md)，入口速查见 [SKILL.md](SKILL.md)。
 
 提交类步骤建议这样写，确认看到了结果元素、加载提示也已消失：
 
@@ -167,7 +167,7 @@ Skill 只提供操作方法。先确认客户端已经连接浏览器工具，�
 
 ## 进一步了解
 
-- [完整操作规则与脚本用法](SKILL.md)
+- [操作速查](SKILL.md)；模拟器细则：[登记](references/sim-lease.md) · [占用与收尾](references/sim-busy.md) · [执行计划](references/sim-plan.md) · [读结果](references/sim-result.md) · [读不到与停止](references/sim-recover.md)
 - [性能记录与测试限制](docs/benchmark.md)
 - [发布审查记录](docs/review.md)
 - [0.2.0 观察可靠性改动](docs/observation-0.2.md)
