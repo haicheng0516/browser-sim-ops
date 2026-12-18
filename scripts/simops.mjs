@@ -40,6 +40,8 @@ const EXIT = { ok: 0, failed: 1, usage: 2, unknown: 3, busy: 4, paused: 5 };
 
 function parseArgs(argv) {
   const [cmd, ...rest] = argv;
+  if (cmd === 'help' || cmd === '--help' || cmd === '-h') return { _: 'help', topic: rest[0] };
+  if (rest.includes('--help') || rest.includes('-h')) return { _: 'help', topic: cmd };
   const o = { _: cmd };
   const options = ['udid', 'owner', 'plan', 'screenshot', 'pause-file', 'limit'];
   if (cmd === 'hold' || cmd === 'release') options.push('note', 'work');
@@ -798,6 +800,36 @@ async function cmdStop(o) {
   out(res);
 }
 
+// ---------- help ----------
+
+const HELP = {
+  doctor: 'doctor [--udid U]\n  只查依赖与设备状态，不登记、不启动。顶层 node/xcode/booted/serve_sim/ready；带 --udid 加 device.helper/ax/lease/paused。',
+  start: 'start --udid U --owner NAME\n  复用或启动 serve-sim 并登记占用。收尾：只 start 过的用 stop。',
+  hold: 'hold --udid U --owner NAME --note N [--work W] [--holder-pid PID]\n  只装包或跑 XCTest 时登记（关机也可）。同 owner+note+work 可重入；无 --holder-pid 时空闲 SIMOPS_RECLAIM_IDLE_MIN（默认 30）分钟后可被收回。',
+  release: 'release --udid U --owner NAME --note N [--work W]\n  归还登记并关掉本 owner 启动的 helper；三项不匹配时退出 0、released:false。',
+  ax: 'ax --udid U [--limit N]\n  读一次界面：类型|label|id=..|x,y,w,h。',
+  check: 'check --plan FILE|- [--udid U]\n  离线校验计划格式，不碰设备、登记或锁。',
+  guard: 'guard --udid U --owner NAME [--require-lease yes]\n  持设备锁到 stdin 关闭；stdout 出现 {"ok":true,...} 才动手。不建登记、不启动设备。',
+  run: 'run --udid U --owner NAME --plan FILE|- [--screenshot OUT.png] [--pause-file F]\n  执行 1-20 步已确认的计划；改动计划后先 check。',
+  stop: 'stop --udid U --owner NAME\n  只关自己启动的 helper；有任务登记就留着。不关模拟器和浏览器页。',
+  unlock: 'unlock --udid U --owner NAME\n  只移除持锁进程已退出的锁；之后先核清上次 run 最后一个动作的结果。',
+  pause: 'pause --udid U\n  在下一检查点暂停。',
+  resume: 'resume --udid U\n  只有用户明确要求才解除暂停。',
+};
+const HELP_FOOT = [
+  '退出码：0 ok，1 failed，2 参数/计划错，3 unknown（只核验不重发），4 SIM_BUSY 或登记不符，5 paused。',
+  '派发变量：FY_SIM_OWNER、FY_SIM_NOTE、FY_SIM_WORK、FY_TASK_CONTEXT（start/run/stop/guard 在锁内核对）。',
+  '状态目录：SIMOPS_STATE_DIR；serve-sim：SIMOPS_SERVE_SIM。细则见本技能 SKILL.md 与 references/。',
+].join('\n');
+function cmdHelp(o) {
+  const t = o.topic, alias = Object.hasOwn(HELP, t ?? '') ? t : null;
+  const body = alias
+    ? `usage: simops.mjs ${HELP[alias]}`
+    : `usage: simops.mjs <command> [options]\n\n${Object.values(HELP).map(h => '  ' + h.split('\n')[0]).join('\n')}\n\n每个命令：simops.mjs <command> --help`;
+  process.stdout.write(`${body}\n\n${HELP_FOOT}\n`);
+  if (t && !alias) process.exitCode = EXIT.usage;
+}
+
 // ---------- main ----------
 
 const o = (() => { try { return parseArgs(process.argv.slice(2)); } catch (e) { return { _: 'error', err: e }; } })();
@@ -806,7 +838,7 @@ function cmdUnlock(o) {
   out(unlockStale(stateDir(), o.udid, o.owner, { alive, startOf: processStart, clock: START_CLOCK }));
 }
 
-const table = { doctor: cmdDoctor, check: cmdCheck, start: cmdStart, hold: cmdHold, release: cmdRelease, ax: cmdAx, run: cmdRun, stop: cmdStop, guard: cmdGuard, unlock: cmdUnlock, pause: x => cmdPause(x, true), resume: x => cmdPause(x, false) };
+const table = { doctor: cmdDoctor, check: cmdCheck, start: cmdStart, hold: cmdHold, release: cmdRelease, ax: cmdAx, run: cmdRun, stop: cmdStop, guard: cmdGuard, unlock: cmdUnlock, help: cmdHelp, pause: x => cmdPause(x, true), resume: x => cmdPause(x, false) };
 let untrap = null, releaseLock = null;
 try {
   if (o.err) throw o.err;
