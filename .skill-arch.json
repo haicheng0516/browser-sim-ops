@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "entry": "SKILL.md",
+  "skillRoot": "",
+  "routes": [
+    "SKILL.md"
+  ],
+  "cards": [
+    "references/*.md"
+  ],
+  "contracts": {},
+  "outside": []
+}
